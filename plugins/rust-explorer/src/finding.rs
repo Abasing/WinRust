@@ -66,9 +66,9 @@ pub(super) fn search(h: HWND, q: &str) {
     };
     ui::set_search(Some(q.to_string()));
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
+    reset_thumbs(); // before the rows change, as in load()
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
     list_view(list, false);
-    reset_thumbs();
     put(list, LVM_DELETEALLITEMS, 0, 0);
     put(list, LVM_SETITEMCOUNT, n, 0);
 }

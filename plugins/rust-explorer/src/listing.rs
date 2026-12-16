@@ -182,6 +182,9 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     SEEN_CHANGE.set(seen);
     if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
+    // before the rows change: anything below may repaint the list, and a picture asked for then under the old
+    // listing's number was dropped on arrival while its row stayed "asked", blank until Refresh
+    reset_thumbs();
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone(); st.rows = rows;
@@ -194,7 +197,6 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
-    reset_thumbs();
     if same && !desk() {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
