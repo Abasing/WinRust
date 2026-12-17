@@ -5,7 +5,15 @@ use super::*;
 
 const BAR_SHOW_MS: f32 = 220.0;
 const BAR_HIDE_MS: f32 = 240.0;
-const BAR_TIMER_MS: u32 = 4;
+/// Frame timer of the bar slide and the flyout fades. SetTimer clamps anything below USER_TIMER_MINIMUM (10 ms),
+/// so 10 is the real floor; with timeBeginPeriod(1) held it ticks at ~10 ms instead of the default ~15.6 ms.
+pub(super) const ANIM_TIMER_MS: u32 = 10;
+const _: () = assert!(ANIM_TIMER_MS >= 10, "SetTimer clamps below USER_TIMER_MINIMUM (10 ms)");
+
+/// Animations that need 1 ms timer resolution while they run; the period is held while any of them is active.
+pub(super) const HI_RES_BAR: u8 = 1;
+pub(super) const HI_RES_FLY_OPEN: u8 = 2;
+pub(super) const HI_RES_FLY_GHOST: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct BarSlide {
@@ -112,14 +120,34 @@ pub(super) fn should_start_slide(active: Option<BarSlide>, cur: f32, target: f32
     cur != target && !active.is_some_and(|s| s.target == target)
 }
 
-unsafe fn set_hi_res_timer(on: bool) {
-    thread_local!(static ACTIVE: Cell<bool> = const { Cell::new(false) });
-    if ACTIVE.replace(on) == on {
-        return;
+/// The owner mask after `owner` starts (`on`) or stops animating.
+fn hi_res_mask(mask: u8, owner: u8, on: bool) -> u8 {
+    if on { mask | owner } else { mask & !owner }
+}
+
+/// What to do with the 1 ms period: `Some(true)` begin it, `Some(false)` end it, `None` leave it.
+/// `period_on` only counts a timeBeginPeriod that succeeded, so a failed begin is never paired with an end
+/// (and is retried by the next animation that starts).
+fn hi_res_action(mask: u8, period_on: bool) -> Option<bool> {
+    match (mask != 0, period_on) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     }
+}
+
+/// Holds timeBeginPeriod(1) while any animation in the `owner` mask runs (bar slide, flyout open, flyout fade-out).
+pub(super) unsafe fn hi_res_timer(owner: u8, on: bool) {
+    // (owner mask, whether our timeBeginPeriod(1) is in effect)
+    static STATE: std::sync::Mutex<(u8, bool)> = std::sync::Mutex::new((0, false));
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.0 = hi_res_mask(st.0, owner, on);
+    let Some(begin) = hi_res_action(st.0, st.1) else {
+        return;
+    };
     type TimePeriod = unsafe extern "system" fn(u32) -> u32;
     static FNS: std::sync::OnceLock<(Option<TimePeriod>, Option<TimePeriod>)> = std::sync::OnceLock::new();
-    let (begin, end) = *FNS.get_or_init(|| {
+    let (begin_fn, end_fn) = *FNS.get_or_init(|| {
         let dll = LoadLibraryW(wide("winmm.dll").as_ptr());
         if dll.is_null() {
             return (None, None);
@@ -127,15 +155,26 @@ unsafe fn set_hi_res_timer(on: bool) {
         let load = |name: &[u8]| GetProcAddress(dll, name.as_ptr()).map(|f| std::mem::transmute::<_, TimePeriod>(f));
         (load(b"timeBeginPeriod\0"), load(b"timeEndPeriod\0"))
     });
-    if let Some(f) = if on { begin } else { end } {
-        f(1);
+    const TIMERR_NOERROR: u32 = 0;
+    if begin {
+        st.1 = begin_fn.is_some_and(|f| f(1) == TIMERR_NOERROR);
+    } else {
+        if let Some(f) = end_fn {
+            f(1);
+        }
+        st.1 = false;
     }
 }
 
-unsafe fn finish_bar_slide(hwnd: HWND) {
+/// Ends the slide without the deferred window refresh (the bar is going away).
+pub(super) unsafe fn stop_bar_slide(hwnd: HWND) {
     BAR_SLIDE.set(None);
-    set_hi_res_timer(false);
+    hi_res_timer(HI_RES_BAR, false);
     KillTimer(hwnd, 5);
+}
+
+unsafe fn finish_bar_slide(hwnd: HWND) {
+    stop_bar_slide(hwnd);
     if WIN_DIRTY.get() {
         SetTimer(hwnd, 8, 1, None);
     }
@@ -151,16 +190,15 @@ pub(super) unsafe fn bar_anim(hwnd: HWND) {
         return;
     }
     BAR_SLIDE.set(Some(BarSlide { t0: now_ms(), p0: cur, target, last_pos: None }));
-    set_hi_res_timer(true);
-    SetTimer(hwnd, 5, BAR_TIMER_MS, None);
+    hi_res_timer(HI_RES_BAR, true);
+    SetTimer(hwnd, 5, ANIM_TIMER_MS, None);
 }
 
 pub(super) unsafe fn bar_step(hwnd: HWND) {
     let target = bar_target();
     let now = now_ms();
     let Some(mut slide) = BAR_SLIDE.get() else {
-        KillTimer(hwnd, 5);
-        set_hi_res_timer(false);
+        finish_bar_slide(hwnd);
         return;
     };
     if slide.target != target {
@@ -206,5 +244,31 @@ mod tests {
         let rev = BarSlide { t0: 2000, p0: 0.5, target: 0.0, last_pos: None };
         assert!((rev.progress(2060) - 0.25).abs() < 0.01);
         assert_eq!(rev.progress(2120), 0.0);
+    }
+
+    #[test]
+    fn hi_res_period_is_held_while_any_animation_runs() {
+        // Bar slide starts: begin the period.
+        let m = hi_res_mask(0, HI_RES_BAR, true);
+        assert_eq!(hi_res_action(m, false), Some(true));
+        // A flyout opens mid-slide: already held, nothing to do.
+        let m = hi_res_mask(m, HI_RES_FLY_OPEN, true);
+        assert_eq!(hi_res_action(m, true), None);
+        // The slide lands but the flyout is still animating: keep it.
+        let m = hi_res_mask(m, HI_RES_BAR, false);
+        assert_eq!(hi_res_action(m, true), None);
+        // Last one stops: end it. Stopping again is a no-op.
+        let m = hi_res_mask(m, HI_RES_FLY_OPEN, false);
+        assert_eq!(m, 0);
+        assert_eq!(hi_res_action(m, true), Some(false));
+        assert_eq!(hi_res_action(hi_res_mask(m, HI_RES_FLY_OPEN, false), false), None);
+    }
+
+    #[test]
+    fn failed_begin_is_never_ended_and_is_retried() {
+        // timeBeginPeriod failed (period_on stayed false): stopping must not call timeEndPeriod...
+        assert_eq!(hi_res_action(0, false), None);
+        // ...and the next animation tries to begin it again.
+        assert_eq!(hi_res_action(HI_RES_FLY_GHOST, false), Some(true));
     }
 }
