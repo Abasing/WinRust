@@ -31,24 +31,24 @@ pub fn draw_graph(g: &G, r: R, series: &[(&VecDeque<f32>, Rgb)], ymax: f32, grid
             g.hline(r.l, r.r, r.t + r.h() * i / rows, gc);
         }
     }
-    g.clip(r.inset(1));
-    for (data, color) in series {
-        let n = data.len();
-        if n < 2 {
-            continue;
+    g.with_clip(r.inset(1), || {
+        for (data, color) in series {
+            let n = data.len();
+            if n < 2 {
+                continue;
+            }
+            let pt = |i: usize, v: f32| POINT {
+                x: r.r - ((n - 1 - i) as i32) * r.w() / (CAP as i32 - 1),
+                y: r.b - 1 - ((v / ymax.max(0.001)).clamp(0.0, 1.0) * (r.h() - 2) as f32) as i32,
+            };
+            let pts: Vec<POINT> = data.iter().enumerate().map(|(i, &v)| pt(i, v)).collect();
+            let mut poly = pts.clone();
+            poly.push(POINT { x: pts[n - 1].x, y: r.b });
+            poly.push(POINT { x: pts[0].x, y: r.b });
+            g.polygon(&poly, th.bg.lerp(*color, 0.28));
+            g.polyline(&pts, *color, g.px(1.5).max(1));
         }
-        let pt = |i: usize, v: f32| POINT {
-            x: r.r - ((n - 1 - i) as i32) * r.w() / (CAP as i32 - 1),
-            y: r.b - 1 - ((v / ymax.max(0.001)).clamp(0.0, 1.0) * (r.h() - 2) as f32) as i32,
-        };
-        let pts: Vec<POINT> = data.iter().enumerate().map(|(i, &v)| pt(i, v)).collect();
-        let mut poly = pts.clone();
-        poly.push(POINT { x: pts[n - 1].x, y: r.b });
-        poly.push(POINT { x: pts[0].x, y: r.b });
-        g.polygon(&poly, th.bg.lerp(*color, 0.28));
-        g.polyline(&pts, *color, g.px(1.5).max(1));
-    }
-    g.unclip();
+    });
     let first = series.first().map_or(th.border, |s| s.1);
     g.frame(r, th.bg.lerp(first, 0.75));
 }
@@ -321,51 +321,50 @@ impl App {
         let sy = ui.scroll.round() as i32;
         let shift = |r: R| R::new(r.l, r.t - sy, r.r, r.b - sy);
 
-        let clip = R::new(lay.perf_list.r + g.px(1.0), lay.body.t, lay.body.r, lay.body.b);
-        g.clip(clip);
+        let clip = R::new(lay.perf_list.r + g.px(1.0), lay.perf_main.t, lay.body.r, lay.perf_main.b);
+        g.with_clip(clip, || {
+            let (title_r, dev_l) = split_header(m.l, m.r, g.text_w(&it.big_title, Font::Huge) + g.px(4.0), g.text_w(&it.device, Font::Big) + g.px(4.0), g.px(12.0));
+            g.text(shift(R::new(m.l, m.t, title_r, m.t + g.px(48.0))), &it.big_title, Font::Huge, th.text);
+            g.text_right(shift(R::new(dev_l, m.t + g.px(10.0), m.r, m.t + g.px(40.0))), &it.device, Font::Big, th.text);
 
-        let (title_r, dev_l) = split_header(m.l, m.r, g.text_w(&it.big_title, Font::Huge) + g.px(4.0), g.text_w(&it.device, Font::Big) + g.px(4.0), g.px(12.0));
-        g.text(shift(R::new(m.l, m.t, title_r, m.t + g.px(48.0))), &it.big_title, Font::Huge, th.text);
-        g.text_right(shift(R::new(dev_l, m.t + g.px(10.0), m.r, m.t + g.px(40.0))), &it.device, Font::Big, th.text);
-
-        let block = shift(pl.graph);
-        self.draw_graph_block(g, it, block);
-        g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(20.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒", es: "60 segundos", de: "60 Sekunden", fr: "60 secondes", tr: "60 saniye", tw: "60 秒"), Font::Small, th.dim);
-        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(20.0)), "0", Font::Small, th.dim);
-        if let Some((cap, segs)) = &it.composition {
-            let cy = pl.comp_y - sy;
-            g.text(R::new(m.l, cy, m.r, cy + g.px(18.0)), cap, Font::Small, th.dim);
-            let br = R::new(m.l, cy + g.px(22.0), m.r, cy + g.px(22.0) + g.px(28.0));
-            g.fill(br, th.bg.lerp(th.text, 0.06));
-            let mut x = br.l;
-            for (frac, color) in segs {
-                let w = (br.w() as f32 * frac) as i32;
-                g.fill(R::new(x, br.t, (x + w).min(br.r), br.b), *color);
-                x += w;
+            let block = shift(pl.graph);
+            self.draw_graph_block(g, it, block);
+            g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(20.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒", es: "60 segundos", de: "60 Sekunden", fr: "60 secondes", tr: "60 saniye", tw: "60 秒"), Font::Small, th.dim);
+            g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(20.0)), "0", Font::Small, th.dim);
+            if let Some((cap, segs)) = &it.composition {
+                let cy = pl.comp_y - sy;
+                g.text(R::new(m.l, cy, m.r, cy + g.px(18.0)), cap, Font::Small, th.dim);
+                let br = R::new(m.l, cy + g.px(22.0), m.r, cy + g.px(22.0) + g.px(28.0));
+                g.fill(br, th.bg.lerp(th.text, 0.06));
+                let mut x = br.l;
+                for (frac, color) in segs {
+                    let w = (br.w() as f32 * frac) as i32;
+                    g.fill(R::new(x, br.t, (x + w).min(br.r), br.b), *color);
+                    x += w;
+                }
+                g.frame(br, th.border);
             }
-            g.frame(br, th.border);
-        }
-        // крупные показатели слева и перечень сведений справа
-        let (mut bx, mut by) = (m.l, pl.stats_y - sy);
-        for (i, (label, value)) in it.stats.iter().enumerate() {
-            let col_i = i % pl.stat_cols;
-            if i > 0 && col_i == 0 {
-                bx = m.l;
-                by += g.px(66.0);
+            // крупные показатели слева и перечень сведений справа
+            let (mut bx, mut by) = (m.l, pl.stats_y - sy);
+            for (i, (label, value)) in it.stats.iter().enumerate() {
+                let col_i = i % pl.stat_cols;
+                if i > 0 && col_i == 0 {
+                    bx = m.l;
+                    by += g.px(66.0);
+                }
+                let lbl_r = (bx + pl.col_w).min(pl.stats_r);
+                let val_r = if col_i + 1 < pl.stat_cols { (bx + pl.col_w + pl.col_gap - g.px(6.0)).min(pl.stats_r) } else { pl.stats_r };
+                g.text(R::new(bx, by, lbl_r, by + g.px(18.0)), label, Font::Small, th.dim);
+                g.text(R::new(bx, by + g.px(18.0), val_r, by + g.px(48.0)), value, Font::Big, th.text);
+                bx += pl.col_w + pl.col_gap;
             }
-            let lbl_r = (bx + pl.col_w).min(m.r);
-            let val_r = if col_i + 1 < pl.stat_cols { (bx + pl.col_w + pl.col_gap - g.px(6.0)).min(m.r) } else { m.r };
-            g.text(R::new(bx, by, lbl_r, by + g.px(18.0)), label, Font::Small, th.dim);
-            g.text(R::new(bx, by + g.px(18.0), val_r, by + g.px(48.0)), value, Font::Big, th.text);
-            bx += pl.col_w + pl.col_gap;
-        }
-        let mut ry = pl.facts_y - sy;
-        for (k, v) in &it.facts {
-            g.text(R::new(pl.facts_x, ry, pl.facts_x + pl.key_w, ry + g.px(22.0)), k, Font::Small, th.dim);
-            g.text(R::new(pl.facts_x + pl.key_w, ry, m.r, ry + g.px(22.0)), v, Font::Small, th.text);
-            ry += g.px(22.0);
-        }
-        g.unclip();
+            let mut ry = pl.facts_y - sy;
+            for (k, v) in &it.facts {
+                g.text(R::new(pl.facts_x, ry, pl.facts_x + pl.key_w, ry + g.px(22.0)), k, Font::Small, th.dim);
+                g.text(R::new(pl.facts_x + pl.key_w, ry, m.r, ry + g.px(22.0)), v, Font::Small, th.text);
+                ry += g.px(22.0);
+            }
+        });
 
         draw_vbar(g, lay.vbar, pl.content_h as f64, ui.scroll, ui.drag.is_some() || ui.hit == Hit::VBar);
     }
@@ -508,6 +507,7 @@ pub struct PerfLayout {
     pub graph: R,
     pub comp_y: i32,
     pub stats_y: i32,
+    pub stats_r: i32,
     pub stat_cols: usize,
     pub col_w: i32,
     pub col_gap: i32,
@@ -543,19 +543,28 @@ pub fn perf_layout(vp: R, scale: f64, m: PerfMetrics) -> PerfLayout {
     let stats_bottom = if stat_rows == 0 { stats_y } else { stats_y + (stat_rows - 1) * px(66.0) + px(48.0) };
     // the facts go right of the stats when there is room, otherwise below them: in a narrow window the value
     // column used to start past the right edge and showed nothing (#170)
-    let stats_r = vp.l + stat_cols as i32 * (col_w + col_gap) + px(40.0);
-    let side_by_side = vp.r - stats_r >= px(380.0);
+    let min_facts_x = vp.l + stat_cols as i32 * (col_w + col_gap) + px(40.0);
+    let side_by_side = vp.r - min_facts_x >= px(380.0);
     let (facts_x, facts_y) = if side_by_side {
-        (stats_r.max(vp.r - px(520.0)), stats_y)
+        (min_facts_x.max(vp.r - px(520.0)), stats_y)
     } else {
         (vp.l, if stat_rows == 0 { stats_y } else { stats_bottom + px(18.0) })
     };
+    let stats_r = if side_by_side { (facts_x - px(12.0)).max(vp.l) } else { vp.r };
     let key_w = px(230.0).min(((vp.r - facts_x) * 3 / 5).max(px(80.0)));
     let facts_bottom = facts_y + m.facts_count as i32 * px(22.0);
     let last_bottom = stats_bottom.max(facts_bottom);
     let content_h = (last_bottom - vp.t + px(12.0)).max(0);
     let max_scroll = (content_h - vp.h()).max(0);
-    PerfLayout { graph, comp_y, stats_y, stat_cols, col_w, col_gap, facts_x, facts_y, key_w, side_by_side, last_bottom, content_h, max_scroll }
+    PerfLayout { graph, comp_y, stats_y, stats_r, stat_cols, col_w, col_gap, facts_x, facts_y, key_w, side_by_side, last_bottom, content_h, max_scroll }
+}
+
+fn mem_dimm_facts(mh: &crate::hw::MemHw) -> Option<(&'static str, Option<&str>)> {
+    if mh.dimms.is_empty() {
+        return None;
+    }
+    let mfr = mh.dimms.first().map(|x| x.mfr.as_str()).filter(|s| !s.is_empty());
+    Some((mh.kind(), mfr))
 }
 
 pub fn perf_metrics(d: &Data, kind: PerfKind) -> PerfMetrics {
@@ -564,12 +573,9 @@ pub fn perf_metrics(d: &Data, kind: PerfKind) -> PerfMetrics {
     match active {
         PerfKind::Cpu => PerfMetrics { layout: GLayout::Single, has_composition: false, stats_count: 6, stat_cols: 2, facts_count: 8 },
         PerfKind::Mem => {
-            let mh = &d.hw_mem;
-            let facts_count = if mh.dimms.is_empty() {
-                0
-            } else {
-                4 + usize::from(!mh.kind().is_empty()) + usize::from(mh.dimms.first().is_some_and(|x| !x.mfr.is_empty()))
-            };
+            let facts_count = mem_dimm_facts(&d.hw_mem).map_or(0, |(kind_txt, mfr)| {
+                4 + usize::from(!kind_txt.is_empty()) + usize::from(mfr.is_some())
+            });
             PerfMetrics { layout: GLayout::Single, has_composition: true, stats_count: 6, stat_cols: 2, facts_count }
         }
         PerfKind::Disk(_) => PerfMetrics { layout: GLayout::Stack, has_composition: false, stats_count: 4, stat_cols: 2, facts_count: 5 },
@@ -775,7 +781,7 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                 let compressed = d.procs.iter().find(|p| p.name.eq_ignore_ascii_case("Memory Compression")).map_or(0, |p| p.mem);
                 let cached = if d.sample.mem_modified + d.sample.mem_standby > 0 { d.sample.mem_modified + d.sample.mem_standby } else { m.cache };
                 let mut facts: Vec<(String, String)> = vec![];
-                if !mh.dimms.is_empty() {
+                if let Some((kind_txt, mfr)) = mem_dimm_facts(mh) {
                     facts.push((t!("Скорость:", "Speed:", ja: "速度:", pt: "Velocidade:", zh: "速度：", es: "Velocidad:", de: "Geschwindigkeit:", fr: "Vitesse :", tr: "Hız:", tw: "速度：").into(), tf!("{} МТ/с", "{} MT/s", ja: "{} MT/秒", pt: "{} MT/s", zh: "{} MT/s", tr: "{} MT/sn", mh.speed())));
                     facts.push((t!("Использовано слотов:", "Slots used:", ja: "使用中のスロット:", pt: "Slots usados:", zh: "已用插槽：", es: "Ranuras usadas:", de: "Verwendete Steckplätze:", fr: "Emplacements utilisés :", tr: "Kullanılan yuvalar:", tw: "已使用插槽：").into(), tf!("{} из {}", "{} of {}", ja: "{} / {}", pt: "{} de {}", zh: "{} / {}", es: "{} de {}", de: "{} von {}", fr: "{} sur {}", tr: "{} / {}", tw: "{} / {}", mh.dimms.len(), mh.slots.max(mh.dimms.len() as u32))));
                     facts.push((t!("Форм-фактор:", "Form factor:", ja: "フォーム ファクター:", pt: "Formato:", zh: "外形规格：", es: "Factor de forma:", de: "Formfaktor:", fr: "Format :", tr: "Biçim faktörü:", tw: "外型規格：").into(), mh.form().into()));
@@ -783,8 +789,8 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                     if !kind_txt.is_empty() {
                         facts.push((t!("Тип:", "Type:", ja: "種類:", pt: "Tipo:", zh: "类型：", es: "Tipo:", de: "Typ:", fr: "Type :", tr: "Tür:", tw: "類型：").into(), kind_txt.into()));
                     }
-                    if let Some(d0) = mh.dimms.first().filter(|x| !x.mfr.is_empty()) {
-                        facts.push((t!("Производитель:", "Manufacturer:", ja: "製造元:", pt: "Fabricante:", zh: "制造商：", es: "Fabricante:", de: "Hersteller:", fr: "Fabricant :", tr: "Üretici:", tw: "製造商：").into(), d0.mfr.clone()));
+                    if let Some(mfr) = mfr {
+                        facts.push((t!("Производитель:", "Manufacturer:", ja: "製造元:", pt: "Fabricante:", zh: "制造商：", es: "Fabricante:", de: "Hersteller:", fr: "Fabricant :", tr: "Üretici:", tw: "製造商：").into(), mfr.into()));
                     }
                 }
                 let t = total.max(1) as f32;
@@ -1042,8 +1048,26 @@ mod tests {
         d.disks = vec![disk(0, "C:")];
         d.nics = vec![nic("Realtek PCIe GbE Family Controller")];
         d.gpus = vec![gpu("AMD Radeon(TM) Graphics", 0x1002)];
-        for item in perf_items(&d) {
-            assert_eq!(perf_metrics(&d, item.kind), item.metrics(), "mismatch for {:?}", item.kind);
+        let dimm = |kind: &'static str, mfr: &str| crate::hw::Dimm {
+            size_mb: 8192,
+            form: "DIMM",
+            kind,
+            speed: 3200,
+            cfg_speed: 3200,
+            locator: "DIMM_A1".into(),
+            mfr: mfr.into(),
+        };
+        for (dimms, expected_mem_facts) in [
+            (vec![], 0),
+            (vec![dimm("", "")], 4),
+            (vec![dimm("DDR4", "")], 5),
+            (vec![dimm("DDR4", "Crucial")], 6),
+        ] {
+            d.hw_mem = crate::hw::MemHw { dimms, slots: 2 };
+            assert_eq!(perf_metrics(&d, PerfKind::Mem).facts_count, expected_mem_facts);
+            for item in perf_items(&d) {
+                assert_eq!(perf_metrics(&d, item.kind), item.metrics(), "mismatch for {:?}", item.kind);
+            }
         }
     }
 
@@ -1071,9 +1095,15 @@ mod tests {
                     assert!(pl.content_h >= 0 && pl.max_scroll >= 0);
                     // Scrolling to max_scroll must bring the bottom of the last stat/fact inside the viewport.
                     assert!(pl.last_bottom - pl.max_scroll <= vp.b, "clipped {kind:?} at {win_w}x{win_h} scale={scale}");
-                    // 2-column stats must stay within the viewport horizontally even when nav is expanded.
+                    // 2-column stats must stay within the viewport horizontally even when nav is expanded,
+                    // and never intrude into the facts column in side-by-side mode.
                     let right_col_l = vp.l + (pl.stat_cols as i32 - 1) * (pl.col_w + pl.col_gap);
-                    assert!(right_col_l < vp.r, "stat col off-screen for {kind:?} at {win_w}x{win_h} nav_open={nav_open}");
+                    assert!(right_col_l < pl.stats_r && pl.stats_r <= vp.r, "stat col off-screen for {kind:?} at {win_w}x{win_h} nav_open={nav_open}");
+                    if pl.side_by_side {
+                        assert!(pl.stats_r < pl.facts_x, "stats right edge overlaps facts for {kind:?} at {win_w}x{win_h} scale={scale}");
+                    } else {
+                        assert_eq!(pl.stats_r, vp.r);
+                    }
                     // At 870x565, CPU, Disk, and GPU overflow vertically and therefore expose scroll range.
                     if win_w == 870.0 && win_h == 565.0 && !nav_open && matches!(kind, PerfKind::Cpu | PerfKind::Disk(_) | PerfKind::Gpu(_)) {
                         assert!(pl.max_scroll > 0, "expected scroll for {kind:?} at 870x565 scale={scale}");
