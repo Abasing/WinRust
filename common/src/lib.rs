@@ -23,6 +23,7 @@ pub mod mem;
 pub mod mft;
 pub mod mft_runs;
 pub mod mods;
+pub mod motion;
 pub mod place;
 pub mod power;
 pub mod proc;
