@@ -155,6 +155,7 @@ struct App {
     page: usize,
     dpi: i32,
     fonts: [isize; 6], // see refresh_fonts
+    fonts_dpi: i32,    // the dpi the fonts were made for (remade after a display scale change)
     mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
     pending: u32,      // seconds left to confirm a display change; 0 = nothing to confirm
     drag: Option<audio::Src>, // a volume slider is being dragged
@@ -476,6 +477,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_KEYDOWN => on_keydown(hwnd, wp),
+            WM_DPICHANGED => {
+                // the display scale changed (Windows Settings, the Display page or the monitor's own setting): the
+                // process is per-monitor DPI aware, so it has to rescale its own fonts, layout and window by itself
+                let dpi = (wp & 0xFFFF) as i32;
+                if dpi > 0 {
+                    APP.with_borrow_mut(|a| a.dpi = dpi);
+                    refresh_fonts();
+                    let r = *(lp as *const RECT);
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    frame(hwnd);
+                    refresh_page(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 0
@@ -498,7 +514,7 @@ fn main() {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
-        SetProcessDPIAware();
+        let _ = winrust_common::dpi::per_monitor_aware_v2();
         let dpi = GetDpiForSystem() as i32;
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure

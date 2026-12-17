@@ -8,7 +8,7 @@ thread_local! {
     pub(super) static BAR_SCREEN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // primary screen (cx, cy) when BAR_WORK was computed
     pub(super) static LAST_APPBAR: Cell<(u32, i32, i32, i32, i32)> = const { Cell::new((u32::MAX, 0, 0, 0, 0)) }; // last (edge, rect) sent via ABM_SETPOS
     pub(super) static DISPLAY_AT: Cell<u64> = const { Cell::new(0) }; // timestamp of last WM_DISPLAYCHANGE
-    pub(super) static DRIFT_GATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // work-area drift correction budget (#312)
+    pub(super) static DRIFT_GATE: Cell<(u64, u64, u32)> = const { Cell::new((0, 0, 0)) }; // work-area drift budget (#312): (episode start, last attempt, count)
 }
 
 /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
@@ -110,10 +110,34 @@ pub(super) unsafe fn fix_work_area_drift(hwnd: HWND) {
     }
 }
 
+/// Maximized windows that kept the monitor-sized frame of a fullscreen state (a browser leaving F11 fullscreen, a
+/// screenshot overlay closing) still have their top edge under the bar although the work area is right again: the
+/// work area did not change, so `set_work_area` never re-seated them. Fit them back without restoring (#569's case).
+pub(super) unsafe fn refit_strays() {
+    let (l, t, r, b) = BAR_WORK.get();
+    if l < 0 {
+        return;
+    }
+    let want = RECT { left: l, top: t, right: r, bottom: b };
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let mon = MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST);
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return;
+    }
+    let wf = WorkFit { mon, screen: mi.rcMonitor, old: want, want, refit_all: true };
+    EnumWindows(Some(fit_maximized), &wf as *const WorkFit as isize);
+}
+
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 pub(super) unsafe fn work_area_drifted() -> bool {
     let want = BAR_WORK.get();
     if want.0 < 0 { return false; }
+    // A fullscreen app owns the screen and Windows sets the work area to the whole monitor for it. That is not drift
+    // to undo: fighting it used up the correction budget mid-transition, so leaving fullscreen was left uncorrected
+    // for up to a minute (a browser restored with its top edge under the bar).
+    let bar = BAR.load(Relaxed) as HWND;
+    if FULLSCREEN.load(Relaxed) || clip::active() || capture_overlay_fullscreen() || (!bar.is_null() && fullscreen_now(bar)) { return false; }
     let mut current: RECT = zeroed();
     let primary = (SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0)
         .then_some(([want.0, want.1, want.2, want.3], [current.left, current.top, current.right, current.bottom]));
@@ -121,9 +145,12 @@ pub(super) unsafe fn work_area_drifted() -> bool {
 }
 
 /// Explorer can insist on its own work area and answer every correction with another change: maximized windows then
-/// resized without end (#312). Three corrections a minute, then Explorer's answer stays until the minute is over.
-pub(super) fn drift_gate((start, n): (u64, u32), now: u64) -> ((u64, u32), bool) {
-    if n == 0 || now.saturating_sub(start) > 60_000 { ((now, 1), true) } else { ((start, n.min(3) + 1), n < 3) }
+/// resized without end (#312). Up to three corrections in one burst (attempts no more than 1.5 s after the last one);
+/// once the work area has been left alone for 1.5 s, a new drift is a new event (a fullscreen app or a screenshot
+/// overlay leaving it full), not Explorer answering us, so the budget starts again and it is fixed at once. A real
+/// fight still hits the gate and leaves Explorer's answer alone until the minute is over.
+pub(super) fn drift_gate((start, last, n): (u64, u64, u32), now: u64) -> ((u64, u64, u32), bool) {
+    if n == 0 || now.saturating_sub(last) > 1500 || now.saturating_sub(start) > 60_000 { ((now, now, 1), true) } else { ((start, now, n.min(3) + 1), n < 3) }
 }
 
 pub(super) unsafe fn may_fix_drift() -> bool {
@@ -133,7 +160,7 @@ pub(super) unsafe fn may_fix_drift() -> bool {
 }
 
 pub(super) fn reset_drift_gate() {
-    DRIFT_GATE.set((0, 0));
+    DRIFT_GATE.set((0, 0, 0));
 }
 
 /// Resize-border overhang of a maximized window: framed windows extend past the work area by SM_C{X,Y}FRAME + SM_CXPADDEDBORDER,

@@ -31,6 +31,37 @@ pub(super) fn keeps_fullscreen(is_fg: bool, fg_is_desktop: bool, fg_on_its_monit
     is_fg || fg_is_desktop || !fg_on_its_monitor
 }
 
+/// True while a full-screen capture overlay owns the foreground (Windows Snipping Tool / ScreenClippingHost, Snipaste,
+/// PixPin and the other tools listed in `fg_covers`). `fg_covers` lets the bar stay visible under them; the work area
+/// they reset in the meantime is not drift to fight, or the correction budget would be spent before they close.
+pub(super) unsafe fn capture_overlay_fullscreen() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsWindowVisible(fg) == 0 {
+        return false;
+    }
+    let mut r: RECT = zeroed();
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetWindowRect(fg, &mut r) == 0 || GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
+        return false;
+    }
+    let file = exe_of(fg).to_lowercase();
+    let file = file.rsplit('\\').next().unwrap_or("");
+    let capture = file.starts_with("sniplite")
+        || [
+            "snippingtool.exe", "screenclippinghost.exe", "snipaste.exe", "pixpin.exe", "fscapture.exe",
+            "greenshot.exe", "sharex.exe", "screentogif.exe", "flameshot.exe", "winshuncapture.exe",
+            "picpick.exe",
+        ].contains(&file);
+    let exs = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    let overlay = exs & WS_EX_TOPMOST != 0 && exs & WS_EX_APPWINDOW == 0 && exs & (WS_EX_TOOLWINDOW | WS_EX_LAYERED) != 0;
+    capture || overlay
+}
+
 /// Every monitor a fullscreen window covers: the foreground one's, and those of windows seen fullscreen that still are.
 pub(crate) unsafe fn fullscreen_monitors(bar: HWND) -> Vec<[i32; 4]> {
     thread_local!(static HELD: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) });
