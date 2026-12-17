@@ -9,8 +9,35 @@ pub(super) fn appdata_file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(name)
 }
 
+fn read_opt_file(name: &str) -> Option<u32> {
+    std::fs::read_to_string(appdata_file(name)).ok().and_then(|s| s.trim().parse().ok())
+}
+
+/// Maps legacy Dynamic Island files onto `Opt::IslandRest` when `topbar-island-rest.txt` is absent.
+fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u32>) -> u32 {
+    if let Some(v) = rest {
+        return v;
+    }
+    if let Some(v) = slim {
+        return if v != 0 { 0 } else { 2 };
+    }
+    if keep_open.is_some_and(|v| v != 0) {
+        return 2;
+    }
+    0
+}
+
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| {
+        let raw = OPTS.map(|(_, f)| read_opt_file(f));
+        let mut vals = raw.map(|v| v.unwrap_or(0));
+        vals[Opt::IslandRest as usize] = resolve_island_rest(
+            raw[Opt::IslandRest as usize],
+            raw[Opt::IslandSlim as usize],
+            raw[Opt::IslandKeepOpen as usize],
+        );
+        vals.map(Into::into)
+    })
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -53,6 +80,13 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    // Clear legacy Dynamic Island files once the user saves the new rest setting so 0 is not overridden on next start.
+    if matches!(o, Opt::IslandRest) {
+        for legacy in [Opt::IslandSlim, Opt::IslandKeepOpen] {
+            opt_vals()[legacy as usize].store(0, Relaxed);
+            let _ = std::fs::remove_file(appdata_file(OPTS[legacy as usize].1));
+        }
+    }
 }
 
 pub(super) fn uses(name: &str) -> u32 {
@@ -164,5 +198,14 @@ mod tests {
         assert!(prtsc_region_of(1));
         assert!(!prtsc_region_of(2));
         assert!(!prtsc_region_of(u32::MAX));
+    }
+
+    #[test]
+    fn legacy_island_settings_migrate_when_new_files_are_absent() {
+        assert_eq!(resolve_island_rest(Some(1), Some(1), Some(1)), 1);
+        assert_eq!(resolve_island_rest(None, Some(1), None), 0);
+        assert_eq!(resolve_island_rest(None, Some(0), None), 2);
+        assert_eq!(resolve_island_rest(None, None, Some(1)), 2);
+        assert_eq!(resolve_island_rest(None, None, None), 0);
     }
 }
