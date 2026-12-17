@@ -13,18 +13,24 @@ fn read_opt_file(name: &str) -> Option<u32> {
     std::fs::read_to_string(appdata_file(name)).ok().and_then(|s| s.trim().parse().ok())
 }
 
+const ISLAND_REST_LINE: u32 = 0;
+const ISLAND_REST_PILL: u32 = 2;
+
 /// Maps legacy Dynamic Island files onto `Opt::IslandRest` when `topbar-island-rest.txt` is absent.
+/// `set_opt` deletes files when set to 0, so on real upgrades legacy flags are absent or non-zero:
+/// `IslandSlim` (1) folded the island into a thin line at rest, while `IslandKeepOpen` (1) without
+/// `IslandSlim` kept it visible instead of folding to a line.
 fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u32>) -> u32 {
     if let Some(v) = rest {
         return v;
     }
-    if let Some(v) = slim {
-        return if v != 0 { 0 } else { 2 };
+    if slim.is_some_and(|v| v != 0) {
+        return ISLAND_REST_LINE;
     }
     if keep_open.is_some_and(|v| v != 0) {
-        return 2;
+        return ISLAND_REST_PILL;
     }
-    0
+    ISLAND_REST_LINE
 }
 
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
@@ -203,9 +209,11 @@ mod tests {
     #[test]
     fn legacy_island_settings_migrate_when_new_files_are_absent() {
         assert_eq!(resolve_island_rest(Some(1), Some(1), Some(1)), 1);
-        assert_eq!(resolve_island_rest(None, Some(1), None), 0);
-        assert_eq!(resolve_island_rest(None, Some(0), None), 2);
-        assert_eq!(resolve_island_rest(None, None, Some(1)), 2);
-        assert_eq!(resolve_island_rest(None, None, None), 0);
+        assert_eq!(resolve_island_rest(None, Some(1), None), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, Some(1), Some(1)), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, None, Some(1)), ISLAND_REST_PILL);
+        assert_eq!(resolve_island_rest(None, Some(0), Some(1)), ISLAND_REST_PILL);
+        assert_eq!(resolve_island_rest(None, Some(0), None), ISLAND_REST_LINE);
+        assert_eq!(resolve_island_rest(None, None, None), ISLAND_REST_LINE);
     }
 }

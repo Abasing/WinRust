@@ -365,6 +365,9 @@ pub(crate) fn forget(hwnd: HWND) {
 unsafe fn grab(r: Area) -> Vec<u32> {
     let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
     let sdc = GetDC(null_mut());
+    if sdc.is_null() {
+        return vec![0; (w * h) as usize];
+    }
     let dc = CreateCompatibleDC(sdc);
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: 0, ..std::mem::zeroed() };
@@ -386,9 +389,7 @@ unsafe fn grab(r: Area) -> Vec<u32> {
     if !dc.is_null() {
         DeleteDC(dc);
     }
-    if !sdc.is_null() {
-        ReleaseDC(null_mut(), sdc);
-    }
+    ReleaseDC(null_mut(), sdc);
     px
 }
 

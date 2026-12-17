@@ -289,6 +289,12 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     });
     let screen = GetDC(null_mut());
     let dc = CreateCompatibleDC(screen);
+    if dc.is_null() {
+        if !screen.is_null() {
+            ReleaseDC(null_mut(), screen);
+        }
+        return;
+    }
     let widths: Vec<i32> = words.iter().map(|(w, _)| text_size(dc, font, w).0).collect();
     let tw = widths.iter().sum::<i32>() + (words.len() as i32 - 1).max(0) * sc(WORD_GAP);
     let n = apps.len() as i32;
@@ -298,13 +304,11 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     let rad = mac::radius(vis).clamp(sc(4), sc(11));
     let hi = vis + rad; // the lower corners lie under the screen's edge
     let (bmp, bits) = mac::dib(screen, wi, hi);
-    if dc.is_null() || bmp.is_null() || bits.is_null() {
+    if bmp.is_null() || bits.is_null() {
         if !bmp.is_null() {
             DeleteObject(bmp);
         }
-        if !dc.is_null() {
-            DeleteDC(dc);
-        }
+        DeleteDC(dc);
         if !screen.is_null() {
             ReleaseDC(null_mut(), screen);
         }
@@ -352,6 +356,9 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     let (obmp, obits) = mac::dib(screen, w, vis);
     ReleaseDC(null_mut(), screen);
     if obmp.is_null() || obits.is_null() {
+        if !obmp.is_null() {
+            DeleteObject(obmp);
+        }
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);
