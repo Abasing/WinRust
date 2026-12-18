@@ -67,8 +67,9 @@ fn clipboard_sequence() -> u32 {
     unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-fn shell_move(cut: bool, paths: &[PathBuf], dir: &Path) -> bool {
-    cut && dir.is_absolute() && !paths.is_empty() && paths.iter().all(|p| p.is_absolute() && jobs::same_volume(p, dir))
+fn folder_merge(paths: &[PathBuf], dir: &Path) -> bool {
+    dir.is_absolute() && paths.iter().all(|p| p.is_absolute() && jobs::same_volume(p, dir))
+        && paths.iter().any(|p| p.file_name().is_some_and(|name| dir.join(name).is_dir()))
 }
 
 fn start_move(h: HWND, paths: Vec<PathBuf>, dest: PathBuf, clipboard: u32) {
@@ -124,14 +125,16 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     let clipboard = clipboard_sequence();
     if MOVING.with_borrow(|m| m.as_ref().is_some_and(|job| job.clipboard == clipboard)) { return; }
     let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return };
-    if shell_move(cut, &paths, dir) {
+    // A plain rename finishes faster on the calling thread. Only a taken folder
+    // name can turn this local move into a recursive shell merge.
+    if cut && folder_merge(&paths, dir) {
         if MOVING.with_borrow(Option::is_none) { start_move(h, paths, dir.clone(), clipboard); }
         return;
     }
     // a name taken by another file in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433).
     // A copy into the folder the file is already in is not a clash: our copier makes "name (2)" instead of the shell's
     // "source and destination names are the same" box.
-    let fast = jobs::can_fast_copy(&paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
+    let fast = !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && jobs::can_fast_copy(&paths, dir) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
     if fast && !jobs::busy() {
         jobs::copy(h as isize, paths, dir.clone(), cut);
     } else {
@@ -216,15 +219,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_drive_cut_including_merge_runs_in_the_shell_worker() {
-        let dest = Path::new(r"C:\Downloads");
-        let mut from = vec![dest.join(r"level\small")];
-        assert!(shell_move(true, &from, dest));
-        assert!(!shell_move(false, &from, dest));
-        assert!(!shell_move(true, &from, Path::new(r"Portable devices\phone")));
-        assert!(!shell_move(true, &[], dest));
-        from.push(PathBuf::from(r"D:\other"));
-        assert!(!shell_move(true, &from, dest));
+    fn taken_folder_name_routes_a_local_move_to_the_worker() {
+        let dest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut from = vec![dest.join(r"level\Cargo.toml")]; // existing file, no folder merge
+        assert!(!folder_merge(&from, dest));
+        from.push(dest.join(r"level\src")); // the destination already has a src folder
+        assert!(folder_merge(&from, dest));
+        assert!(!folder_merge(&from, Path::new(r"Portable devices\phone")));
+        assert!(!folder_merge(&[], dest));
+        from.push(PathBuf::from(r"\\server\share\other"));
+        assert!(!folder_merge(&from, dest));
     }
 
     #[test]
