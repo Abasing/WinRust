@@ -129,7 +129,7 @@ impl BarDropT {
 
 impl IDropTarget_Impl for BarDropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let has = !hdrop_paths(o.ok().ok()).is_empty();
+        let has = unsafe { !hdrop_paths(o.ok().ok()).is_empty() };
         DRAG_HAS_FILES.set(has);
         unsafe {
             self.offer(has, pt, e);
