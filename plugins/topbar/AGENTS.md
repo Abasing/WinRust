@@ -7,13 +7,17 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `activate.rs` | bringing a window to the front, opening and closing apps. |
 | `alt_order.rs` | Alt+Tab order for the switcher |
 | `anim.rs` | easing, hover and press animation, the bar sliding in and out. |
+| `arrange.rs` | the Windows 10 arrangements of the bar's menu: cascade, stacked, side by side, their undo, and the lock. |
 | `app_icon.rs` | The app-icon size rule, kept free of Windows calls so it can be tested on any host. |
 | `appmenu.rs` | the right click menu of a button and moving the bar between monitors. |
 | `apps.rs` | programs, shortcuts, package ids and their icons. |
+| `argus.rs` | Argus's taskbar readings hosted on the bar when their own taskbar is hidden. |
 | `buttons.rs` | the window list, the buttons, their order, layout and hit testing. |
+| `barmenu.rs` | which items the bar's right-click menu has, and in what order (pure). |
 | `clip.rs` | Win+Shift+S: the region clipper. The desktop is copied once, shown dimmed on a full-screen window, and the rec |
 | `clock.rs` | clock texts, their settings, and the Discord badge. |
 | `discord.rs` | Discord's unread count, read from its window title ("(3) Discord \| Friends"). Under Explorer the app's own ove |
+| `drop_target.rs` | files dropped on the bar as an OLE drop target: a file opens with the app under the button. |
 | `emoji.rs` | Win+. / Win+; without Explorer (#581): borderless Windows 11 Fluent emoji & symbol picker. Captures the foregr |
 | `emoji_data.rs` | Generated from Unicode emoji-test.txt (fully-qualified, base emojis). |
 | `events.rs` | window events and the keyboard hook helpers. |
