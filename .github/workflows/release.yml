@@ -5,7 +5,9 @@
 #   2. a manual run picks the tag for you: the version from the root Cargo.toml, its patch number bumped until
 #      the tag is free;
 #   3. ONE release is published whose body is the changelog: the complete title of every commit since the
-#      previous v* tag, and the artifact carries the version in its name.
+#      previous v* tag, and the artifact carries the version in its name. A tag carrying "pre" publishes as a
+#      pre-release; the first release needs a "since" too, so a bootstrap tag (v0.0.0-upstream) marks where the
+#      repository's own changes begin — nothing is built or published from it.
 #
 # Nothing is published until the check and the build have succeeded.
 name: release
@@ -24,6 +26,7 @@ permissions:
 jobs:
   release:
     name: Build and publish
+    if: github.ref_name != 'v0.0.0-upstream' # the bootstrap tag that starts the changelog builds nothing
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -100,6 +103,7 @@ jobs:
           tag_name: ${{ env.TAG }}
           name: WinRust ${{ env.TAG }}
           body: ${{ env.body }}
-          make_latest: 'true'
+          prerelease: ${{ contains(env.TAG, 'pre') }}
+          make_latest: ${{ !contains(env.TAG, 'pre') }}
           files: publish/*
           fail_on_unmatched_files: true
