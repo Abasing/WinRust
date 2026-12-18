@@ -3,8 +3,49 @@
 
 use super::*;
 
+const BAR_SHOW_MS: f32 = 220.0;
+const BAR_HIDE_MS: f32 = 240.0;
+// the dock answers the pointer: in in a fifth of a second, out in a seventh (WinRust's bar keeps its calmer pace)
+const DOCK_SHOW_MS: f32 = 200.0;
+const DOCK_HIDE_MS: f32 = 150.0;
+/// Frame timer of the bar slide and the flyout fades. SetTimer clamps anything below USER_TIMER_MINIMUM (10 ms),
+/// so 10 is the real floor; with timeBeginPeriod(1) held it ticks at ~10 ms instead of the default ~15.6 ms.
+pub(super) const ANIM_TIMER_MS: u32 = 10;
+const _: () = assert!(ANIM_TIMER_MS >= 10, "SetTimer clamps below USER_TIMER_MINIMUM (10 ms)");
+
+/// Animations that need 1 ms timer resolution while they run; the period is held while any of them is active.
+pub(super) const HI_RES_BAR: u8 = 1;
+pub(super) const HI_RES_FLY_OPEN: u8 = 2;
+pub(super) const HI_RES_FLY_GHOST: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct BarSlide {
+    t0: u64,
+    p0: f32,
+    target: f32,
+    full_ms: f32, // a whole slide (0 to 1 or back) this way takes this long
+    last_pos: Option<(i32, i32)>,
+}
+
+impl BarSlide {
+    unsafe fn new(t0: u64, p0: f32, target: f32, last_pos: Option<(i32, i32)>) -> Self {
+        let (show, hide) = if mac_dock() { (DOCK_SHOW_MS, DOCK_HIDE_MS) } else { (BAR_SHOW_MS, BAR_HIDE_MS) };
+        BarSlide { t0, p0, target, full_ms: if target > p0 { show } else { hide }, last_pos }
+    }
+
+    fn progress(self, now: u64) -> f32 {
+        let span = (self.target - self.p0).abs();
+        if span <= f32::EPSILON {
+            return self.target;
+        }
+        let dur = span * self.full_ms;
+        let t = (now.saturating_sub(self.t0) as f32 / dur).clamp(0.0, 1.0);
+        self.p0 + (self.target - self.p0) * t
+    }
+}
+
 thread_local! {
-    pub(super) static BAR_T: Cell<u64> = const { Cell::new(0) };
+    pub(super) static BAR_SLIDE: Cell<Option<BarSlide>> = const { Cell::new(None) };
     pub(super) static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) }; // last clicked element and when
 }
 
@@ -130,21 +171,105 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     }
 }
 
+pub(super) fn bar_target() -> f32 {
+    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
+    // (and the macOS dock while it lies over an app that fills the screen: mac::covered)
+    if FULLSCREEN.load(Relaxed) || ((i18n::style::autohide() || mac_dock()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 }
+}
+
+pub(super) fn bar_sliding() -> bool {
+    BAR_SLIDE.get().is_some()
+}
+
+pub(super) fn should_start_slide(active: Option<BarSlide>, cur: f32, target: f32) -> bool {
+    cur != target && !active.is_some_and(|s| s.target == target)
+}
+
+/// The owner mask after `owner` starts (`on`) or stops animating.
+fn hi_res_mask(mask: u8, owner: u8, on: bool) -> u8 {
+    if on { mask | owner } else { mask & !owner }
+}
+
+/// What to do with the 1 ms period: `Some(true)` begin it, `Some(false)` end it, `None` leave it.
+/// `period_on` only counts a timeBeginPeriod that succeeded, so a failed begin is never paired with an end
+/// (and is retried by the next animation that starts).
+fn hi_res_action(mask: u8, period_on: bool) -> Option<bool> {
+    match (mask != 0, period_on) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Holds timeBeginPeriod(1) while any animation in the `owner` mask runs (bar slide, flyout open, flyout fade-out).
+pub(super) unsafe fn hi_res_timer(owner: u8, on: bool) {
+    // (owner mask, whether our timeBeginPeriod(1) is in effect)
+    static STATE: std::sync::Mutex<(u8, bool)> = std::sync::Mutex::new((0, false));
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.0 = hi_res_mask(st.0, owner, on);
+    let Some(begin) = hi_res_action(st.0, st.1) else {
+        return;
+    };
+    type TimePeriod = unsafe extern "system" fn(u32) -> u32;
+    static FNS: std::sync::OnceLock<(Option<TimePeriod>, Option<TimePeriod>)> = std::sync::OnceLock::new();
+    let (begin_fn, end_fn) = *FNS.get_or_init(|| {
+        let dll = LoadLibraryW(wide("winmm.dll").as_ptr());
+        if dll.is_null() {
+            return (None, None);
+        }
+        let load = |name: &[u8]| GetProcAddress(dll, name.as_ptr()).map(|f| std::mem::transmute::<_, TimePeriod>(f));
+        (load(b"timeBeginPeriod\0"), load(b"timeEndPeriod\0"))
+    });
+    const TIMERR_NOERROR: u32 = 0;
+    if begin {
+        st.1 = begin_fn.is_some_and(|f| f(1) == TIMERR_NOERROR);
+    } else {
+        if let Some(f) = end_fn {
+            f(1);
+        }
+        st.1 = false;
+    }
+}
+
+/// Ends the slide without the deferred window refresh (the bar is going away).
+pub(super) unsafe fn stop_bar_slide(hwnd: HWND) {
+    BAR_SLIDE.set(None);
+    hi_res_timer(HI_RES_BAR, false);
+    KillTimer(hwnd, 5);
+}
+
+unsafe fn finish_bar_slide(hwnd: HWND) {
+    stop_bar_slide(hwnd);
+    if WIN_DIRTY.get() {
+        SetTimer(hwnd, 8, 1, None);
+    }
+}
+
 pub(super) unsafe fn bar_anim(hwnd: HWND) {
-    BAR_T.set(now_ms());
-    SetTimer(hwnd, 5, 15, None);
+    let target = bar_target();
+    let cur = BAR_P.get();
+    if !should_start_slide(BAR_SLIDE.get(), cur, target) {
+        if cur == target {
+            finish_bar_slide(hwnd);
+        }
+        return;
+    }
+    BAR_SLIDE.set(Some(BarSlide::new(now_ms(), cur, target, None)));
+    hi_res_timer(HI_RES_BAR, true);
+    SetTimer(hwnd, 5, ANIM_TIMER_MS, None);
 }
 
 pub(super) unsafe fn bar_step(hwnd: HWND) {
-    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    // (and the macOS dock while it lies over an app that fills the screen: mac::covered)
-    let target = if FULLSCREEN.load(Relaxed) || ((i18n::style::autohide() || mac_dock()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    let target = bar_target();
     let now = now_ms();
-    let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
-    let p = BAR_P.get();
-    // the dock answers the pointer: in in a fifth of a second, out in a seventh (WinRust's bar keeps its calmer pace)
-    let (rise, fall) = if mac_dock() { (200.0, 150.0) } else { (380.0, 240.0) };
-    let p = if p < target { (p + dt / rise).min(target) } else { (p - dt / fall).max(target) };
+    let Some(mut slide) = BAR_SLIDE.get() else {
+        finish_bar_slide(hwnd);
+        return;
+    };
+    if slide.target != target {
+        slide = BarSlide::new(now, BAR_P.get(), target, slide.last_pos);
+    }
+    let p = slide.progress(now);
     BAR_P.set(p);
     if mac_dock() {
         // lying down or standing up, as far as it has come (before anything is painted: the first frame leans too)
@@ -155,10 +280,13 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     let (px, py) = bar_pos();
-    // on top of the other topmost windows only when it comes back, and never while a fullscreen window is up:
-    // raising the bar there knocks it out of fullscreen, which then tries again — the bar flapping in and out
-    // for no reason (the flicker reports). Sliding away never raises it.
-    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
+    if shown || p == target || slide.last_pos != Some((px, py)) {
+        // on top of the other topmost windows only when it comes back, and never while a fullscreen window is up:
+        // raising the bar there knocks it out of fullscreen, which then tries again — the bar flapping in and out
+        // for no reason (the flicker reports). Sliding away never raises it.
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
+        slide.last_pos = Some((px, py));
+    }
     if shown && mac_dock() && !SLID_ONCE.replace(true) {
         // the first time it has no frame to slide in with: drawn before it moves
         liquid::refresh(hwnd);
@@ -169,7 +297,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         mac::corner_place(hwnd); // the desktop corner comes and goes with the dock, not a second later
     }
     if p == target {
-        KillTimer(hwnd, 5);
+        finish_bar_slide(hwnd);
         if p == 1.0 && mac_dock() {
             // It came back over something else than it left: the glass looks at what is behind it again. Only now:
             // looking and bending take 50 ms, which the slide used to wait for before its first step.
@@ -180,5 +308,53 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
             mac::corner_hide();
         }
+    } else {
+        BAR_SLIDE.set(Some(slide));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_slide_tracks_wall_clock_without_frame_cap_or_reset() {
+        let slide = BarSlide { t0: 1000, p0: 0.0, target: 1.0, full_ms: BAR_SHOW_MS, last_pos: None };
+        // A 150 ms DWM stall jumps to the real elapsed ratio rather than clamping dt to 50 ms.
+        assert!((slide.progress(1110) - 0.5).abs() < 0.01);
+        assert_eq!(slide.progress(1220), 1.0);
+        // Re-triggering toward the same target while in flight must not reset t0.
+        assert!(!should_start_slide(Some(slide), 0.5, 1.0));
+        // Reversing mid-slide restarts from the current progress with proportional remaining duration.
+        assert!(should_start_slide(Some(slide), 0.5, 0.0));
+        let rev = BarSlide { t0: 2000, p0: 0.5, target: 0.0, full_ms: BAR_HIDE_MS, last_pos: None };
+        assert!((rev.progress(2060) - 0.25).abs() < 0.01);
+        assert_eq!(rev.progress(2120), 0.0);
+    }
+
+    #[test]
+    fn hi_res_period_is_held_while_any_animation_runs() {
+        // Bar slide starts: begin the period.
+        let m = hi_res_mask(0, HI_RES_BAR, true);
+        assert_eq!(hi_res_action(m, false), Some(true));
+        // A flyout opens mid-slide: already held, nothing to do.
+        let m = hi_res_mask(m, HI_RES_FLY_OPEN, true);
+        assert_eq!(hi_res_action(m, true), None);
+        // The slide lands but the flyout is still animating: keep it.
+        let m = hi_res_mask(m, HI_RES_BAR, false);
+        assert_eq!(hi_res_action(m, true), None);
+        // Last one stops: end it. Stopping again is a no-op.
+        let m = hi_res_mask(m, HI_RES_FLY_OPEN, false);
+        assert_eq!(m, 0);
+        assert_eq!(hi_res_action(m, true), Some(false));
+        assert_eq!(hi_res_action(hi_res_mask(m, HI_RES_FLY_OPEN, false), false), None);
+    }
+
+    #[test]
+    fn failed_begin_is_never_ended_and_is_retried() {
+        // timeBeginPeriod failed (period_on stayed false): stopping must not call timeEndPeriod...
+        assert_eq!(hi_res_action(0, false), None);
+        // ...and the next animation tries to begin it again.
+        assert_eq!(hi_res_action(HI_RES_FLY_GHOST, false), Some(true));
     }
 }

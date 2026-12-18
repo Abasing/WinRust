@@ -966,8 +966,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
         WM_TIMER if wp == 8 => {
-            // window events since the last look (win_event): one refresh for the whole burst
+            // window events since the last look (win_event): one refresh for the whole burst; defer until a slide lands so
+            // EnumWindows / WM_GETICON / multi-bar repaints do not hitch the bar animation
             KillTimer(hwnd, 8);
+            if bar_sliding() {
+                WIN_DIRTY.set(true);
+                return 0;
+            }
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
@@ -976,6 +981,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             second::follow_hidden(); // a display taken off or put back on the list in rust-settings
+            if bar_sliding() {
+                return 0;
+            }
             hide_taskbar_if_shown();
             if work_area_drifted() {
                 if may_fix_drift() {
@@ -1133,6 +1141,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTimer(hwnd, 12, 150, None); // see timer 12: bursts of work-area notices are one event
         }
         WM_DESTROY => {
+            stop_bar_slide(hwnd); // a slide cut short must not leave the 1 ms timer period behind
             lang::stop();
             drop_target::uninstall(hwnd);
             argus::release(hwnd);
