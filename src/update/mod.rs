@@ -8,7 +8,7 @@
 use crate::*;
 mod manifest;
 mod swap;
-use manifest::{VersionAction, sha256_hex, ver, version_action, verify};
+use manifest::{VersionAction, marker_outdated, sha256_hex, ver, version_action, verify};
 use swap::swap_all;
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
@@ -38,6 +38,7 @@ fn targets(name: &str) -> Vec<PathBuf> {
         "topbar.exe" | "reshell.exe" | "oxid-settings.exe" => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)],
         "rs-shell.exe" => vec![rx_dir().join(name)],
+        "rs-wallpaper.exe" => vec![st_dir().join(name)],
         "wintools.exe" => vec![wt_dir().join(name)],
         "wiztree.exe" => vec![wz_dir().join(name)], // never Program Files\wiztree: that path is also the real WizTree.exe (#410)
         "photoview.exe" | "rust-settings.exe" | "purge.exe" => vec![pf.join(name.trim_end_matches(".exe")).join(name)],
@@ -103,7 +104,8 @@ pub(crate) fn autoupdate() -> Result<String, String> {
 fn needs_update(name: &str, t: &Path, sha: &str) -> bool {
     match fs::read(t) {
         Ok(b) => sha256_hex(&b) != sha,
-        Err(_) => !t.exists() && name == "oxid-settings.exe" && bar_dir().join("topbar.exe").is_file(),
+        // a companion that a newer release added to an installed plugin
+        Err(_) => !t.exists() && (name == "oxid-settings.exe" && bar_dir().join("topbar.exe").is_file() || name == "rs-wallpaper.exe" && st_dir().join("rust-settings.exe").is_file()),
     }
 }
 
@@ -258,6 +260,11 @@ fn enable() -> Result<(), String> {
     let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);
     if !same {
         put(&me, &self_exe())?;
+        // installed by hand over an older release: the old marker kept About on it (#836); from_self now brings the other plugins
+        let marker = home().join("version.txt");
+        if fs::read_to_string(&marker).is_ok_and(|s| marker_outdated(&s, current())) {
+            soft("version.txt", fs::write(&marker, current()).map_err(|e| e.to_string()));
+        }
     }
     let exe = self_exe().display().to_string();
     let uninstall = format!("\"{exe}\" rollback --yes");

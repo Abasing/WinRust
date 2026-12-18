@@ -37,6 +37,7 @@ pub(super) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<Strin
     let path = (1..).map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") })).find(|p| !p.exists());
     let p = path?;
     if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
+    record_created(&p);
     p.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
@@ -85,7 +86,11 @@ fn start_move(h: HWND, paths: Vec<PathBuf>, dest: PathBuf, clipboard: u32) {
         unsafe { OleInitialize(None) }.map_err(|e| e.to_string())?;
         let result = sh::fileop(owner as _, sh::Op::Move, &paths, &to);
         unsafe { OleUninitialize() };
-        result.map_err(|e| e.to_string())
+        match result {
+            sh::Outcome::Done => Ok(true),
+            sh::Outcome::Cancelled => Ok(false),
+            sh::Outcome::Failed(e) => Err(e),
+        }
     });
     match worker {
         Ok(worker) => MOVING.set(Some(ShellMove { worker, clipboard, dest, close: false })),
@@ -109,9 +114,13 @@ pub(super) fn finish_move(h: HWND) {
     let Some(job) = MOVING.with_borrow_mut(|m| m.take_if(|job| job.worker.is_finished())) else { return };
     unsafe { KillTimer(h, MOVE_TIMER) };
     match job.worker.join() {
-        Ok(Ok(done)) if clear_cut(done, job.clipboard, clipboard_sequence()) => sh::clip_clear(),
-        Ok(Err(e)) => warn(h, &e),
-        _ => {}
+        Ok(Ok(done)) => {
+            // A merged tree has no unambiguous inverse. Keep the undo stack on the UI thread.
+            if done { record_unsupported(); }
+            if clear_cut(done, job.clipboard, clipboard_sequence()) { sh::clip_clear(); }
+        }
+        Ok(Err(e)) => { record_unsupported(); warn(h, &e); }
+        Err(_) => record_unsupported(),
     }
     if job.close { unsafe { PostMessageW(h, WM_CLOSE, 0, 0) }; }
     else if cur_dir() == job.dest { reload(h); }
@@ -124,7 +133,15 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
     let clipboard = clipboard_sequence();
     if MOVING.with_borrow(|m| m.as_ref().is_some_and(|job| job.clipboard == clipboard)) { return; }
-    let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return };
+    // shortcut: "cut" on a phone pastes as a copy, the originals stay
+    let Some((paths, cut)) = sh::clip_get() else {
+        match sh::paste_items(h, dir) {
+            sh::Outcome::Done => record_unsupported(), // shell items / virtual files: no paths to undo
+            sh::Outcome::Cancelled => {}
+            sh::Outcome::Failed(e) => warn(h, &e),
+        }
+        return;
+    };
     // A plain rename finishes faster on the calling thread. Only a taken folder
     // name can turn this local move into a recursive shell merge.
     if cut && folder_merge(&paths, dir) {
@@ -138,7 +155,7 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     if fast && !jobs::busy() {
         jobs::copy(h as isize, paths, dir.clone(), cut);
     } else {
-        let _ = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
+        shell_paste(h, cut, &paths, dir);
     }
     if cut { sh::clip_clear(); }
 }
