@@ -1,0 +1,105 @@
+# The automated release build, the way the other WinRust-family repositories cut theirs (AirSlice's pipeline):
+#
+#   1. a push of a v* tag, or a manual run, builds everything (plugins, payload, the self-contained installer),
+#      after the full check (clippy with warnings as errors, tests of all three Cargo projects) has passed;
+#   2. a manual run picks the tag for you: the version from the root Cargo.toml, its patch number bumped until
+#      the tag is free;
+#   3. ONE release is published whose body is the changelog: the complete title of every commit since the
+#      previous v* tag, and the artifact carries the version in its name.
+#
+# Nothing is published until the check and the build have succeeded.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.ref_name }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the changelog reads every commit since the previous tag
+
+      - name: Pick the tag of a manual run
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $tag = "v$version"
+          $parts = $version.Split('.')
+          while (git rev-parse -q --verify "refs/tags/$tag") { $parts[2] = [string]([int]$parts[2] + 1); $tag = "v$($parts[0]).$($parts[1]).$($parts[2])" }
+          git config user.name "Abasing"
+          git config user.email "zaminpro2.0@gmail.com"
+          git tag $tag
+          git push origin "refs/tags/$tag"
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Releasing $tag"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+            plugins/chrome-rs
+
+      - name: Clippy and tests (all three Cargo projects)
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+
+      - name: Build all (plugins, payload, installer)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+
+      - name: Stage the release files
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path publish | Out-Null
+          Copy-Item target/release/plugin-launcher.exe "publish/WinRust-$version-setup.exe"
+          $hash = (Get-FileHash "publish/WinRust-$version-setup.exe" -Algorithm SHA256).Hash
+          "$hash  WinRust-$version-setup.exe" | Out-File -Encoding ascii "publish/WinRust-$version-setup.exe.sha256"
+          if ((Get-Item "publish/WinRust-$version-setup.exe").Length -lt 5MB) { throw "The installer is suspiciously small — the payload is not embedded." }
+          Get-ChildItem publish | Format-Table Name, Length
+
+      - name: Build the changelog from the commits since the previous release tag
+        shell: bash
+        run: |
+          LAST=$(git tag --list 'v*' --sort=-v:refname | grep -v "^${TAG}$" | while read t; do if git merge-base --is-ancestor "$t" HEAD 2>/dev/null; then echo "$t"; break; fi; done)
+          if [ -n "$LAST" ]; then
+            NOTES=$(git log --no-merges --format='- %s' "$LAST..HEAD")
+          else
+            NOTES=$(git log --no-merges --format='- %s' HEAD)
+          fi
+          {
+            echo 'body<<BODY_EOF'
+            echo '### Changelog'
+            echo
+            echo "$NOTES"
+            echo 'BODY_EOF'
+          } >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: WinRust ${{ env.TAG }}
+          body: ${{ env.body }}
+          make_latest: 'true'
+          files: publish/*
+          fail_on_unmatched_files: true
