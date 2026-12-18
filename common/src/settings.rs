@@ -288,7 +288,10 @@ fn run(uri: &str) {
         proc::kill_shell_explorers();
         let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
         if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
-            let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            // with the user's normal token: the bar runs elevated and calls this from its own process, and an elevated desktop
+            // shuts out wallpaper apps (Wallpaper Engine, Lively): Windows refuses their 0x052C request for the window behind
+            // the icons, sent from a normal process to an elevated one (UIPI, #840)
+            let _ = crate::launch::executable_args(&rx, &["--desktop"]);
         }
     }
     if !lent.is_null() {
