@@ -155,8 +155,10 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     let (px, py) = bar_pos();
-    // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
-    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown { 0 } else { SWP_NOZORDER });
+    // on top of the other topmost windows only when it comes back, and never while a fullscreen window is up:
+    // raising the bar there knocks it out of fullscreen, which then tries again — the bar flapping in and out
+    // for no reason (the flicker reports). Sliding away never raises it.
+    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
     if shown && mac_dock() && !SLID_ONCE.replace(true) {
         // the first time it has no frame to slide in with: drawn before it moves
         liquid::refresh(hwnd);
