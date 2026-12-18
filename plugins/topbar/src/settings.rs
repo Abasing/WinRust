@@ -91,7 +91,7 @@ fn title() -> &'static str {
 }
 
 /// (glyph, name, what it holds) of each section, in order.
-fn sections() -> [(&'static str, &'static str, &'static str); 9] {
+fn sections() -> [(&'static str, &'static str, &'static str); 10] {
     [
         ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色", es: "Tema y colores", de: "Design und Farben", fr: "Thème et couleurs", tr: "Tema ve renkler", tw: "佈景主題與色彩", ko: "테마 및 색상"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色", es: "Un aspecto listo para la barra y las ventanas, y tus colores encima", de: "Ein fertiges Aussehen für Leiste und Fenster, darüber Ihre Farben", fr: "Une apparence prête à l’emploi pour la barre et les fenêtres, personnalisée avec vos couleurs", tr: "Çubuk ve pencereler için hazır görünüm; üstüne kendi renklerini ekle", tw: "工作列與視窗的現成外觀，以及套用在其上的自訂色彩", ko: "작업 표시줄과 창의 기본 모양 및 사용자 지정 색상")),
         ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", es: "Aspectos guardados", de: "Gespeicherte Designs", fr: "Apparences enregistrées", tr: "Kayıtlı görünümler", tw: "已儲存的外觀", ko: "저장된 모양"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观", es: "Tus propias apariencias para cada momento", de: "Eigene Designs für jede Stimmung", fr: "Vos apparences, selon vos envies", tr: "Her ruh hâline bir görünüm", tw: "依心情儲存自己的外觀", ko: "원하는 모양을 저장하고 다시 사용")),
@@ -102,6 +102,7 @@ fn sections() -> [(&'static str, &'static str, &'static str); 9] {
         ("\u{E722}", t!("Снимки экрана", "Screenshots"), t!("Клавиша, куда сохранять, формат и загрузка", "Hotkey, where to save, format and upload")),
         ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", es: "El idioma de todos los programas de WinRust", de: "Die Sprache aller WinRust-Programme", fr: "Langue de tous les programmes WinRust", tr: "Tüm WinRust programlarının dili", tw: "所有 WinRust 程式的語言", ko: "모든 WinRust 프로그램의 언어")),
         ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", es: "Tema, colores, barra. Los aspectos guardados se conservan", de: "Design, Farben, Leiste. Gespeicherte Designs bleiben erhalten", fr: "Thème, couleurs et barre. Les apparences enregistrées sont conservées", tr: "Tema, renkler ve çubuk sıfırlanır. Kayıtlı görünümler kalır", tw: "佈景主題、色彩、工作列。已儲存的外觀會保留", ko: "테마, 색상, 작업 표시줄을 초기화합니다. 저장한 모양은 유지됩니다.")),
+        ("\u{E700}", t!("Меню панели", "Bar menu", ja: "バーのメニュー", pt: "Menu da barra", zh: "任务栏菜单", es: "Menú de la barra", de: "Leistenmenü", fr: "Menu de la barre", tr: "Çubuk menüsü", tw: "工作列選單", ko: "작업 표시줄 메뉴"), t!("Что открывает правый клик по панели, и в каком порядке", "What a right click on the bar opens, and in what order", ja: "バーを右クリックしたときの項目とその順序", pt: "O que um clique direito na barra abre, e em que ordem", zh: "右键点击任务栏打开的内容及其顺序", es: "Lo que abre un clic derecho en la barra, y en qué orden", de: "Was ein Rechtsklick auf die Leiste öffnet, und in welcher Reihenfolge", fr: "Ce qu'ouvre un clic droit sur la barre, et dans quel ordre", tr: "Çubuğa sağ tıklamanın açtığı şey ve sırası", tw: "右鍵點擊工作列會開啟的項目及其順序", ko: "작업 표시줄을 오른쪽 클릭했을 때 열리는 항목과 순서")),
     ]
 }
 
@@ -576,6 +577,35 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }));
             v
         }
+        9 => {
+            let order = crate::barmenu::order();
+            let n = order.len();
+            let op = i18n::style::bar_opacity();
+            let mut v = vec![head(t!("Элементы меню", "The menu's items", ja: "メニューの項目", pt: "Itens do menu", zh: "菜单项目", es: "Elementos del menú", de: "Menüeinträge", fr: "Éléments du menu", tr: "Menü öğeleri", tw: "選單項目", ko: "메뉴 항목")).hint(t!("✕ — убрать из меню, ↑↓ — передвинуть", "✕ — remove from the menu, ↑↓ — move it", ja: "✕ — メニューから外す、↑↓ — 移動", pt: "✕ — tira do menu, ↑↓ — move", zh: "✕ — 从菜单移除，↑↓ — 移动", es: "✕ — quita del menú, ↑↓ — mueve", de: "✕ — aus dem Menü entfernen, ↑↓ — verschieben", fr: "✕ — retire du menu, ↑↓ — déplace", tr: "✕ — menüden kaldır, ↑↓ — taşı", tw: "✕ — 從選單移除，↑↓ — 移動", ko: "✕ — 메뉴에서 제거, ↑↓ — 이동"))];
+            for i in crate::barmenu::CATALOG {
+                let hint = match order.iter().position(|&x| x == i) {
+                    Some(p) => tf!("В меню · место {} из {}", "In the menu · place {} of {}", ja: "メニュー · {} / {} 番目", pt: "No menu · lugar {} de {}", zh: "菜单中 · 第 {} / {} 位", es: "En el menú · lugar {} de {}", de: "Im Menü · Platz {} von {}", fr: "Dans le menu · place {} sur {}", tr: "Menüde · {} / {} sırada", tw: "選單中 · 第 {} / {} 位", ko: "메뉴 · {} / {}번째", p + 1, n),
+                    None => t!("Скрыто", "Hidden", ja: "非表示", pt: "Ocultado", zh: "已隐藏", es: "Oculto", de: "Ausgeblendet", fr: "Masqué", tr: "Gizli", tw: "已隱藏", ko: "숨김").to_string(),
+                };
+                v.push(Row::new(crate::fly::menus::bar_menu_label(i, op), Kind::Choice(vec!["✕".into(), "↑".into(), "↓".into()], None), move |chip| {
+                    let mut order = crate::barmenu::order();
+                    match chip {
+                        0 => order.retain(|&x| x != i),
+                        1 => {
+                            crate::barmenu::shifted(&mut order, i, true);
+                        }
+                        _ => {
+                            crate::barmenu::shifted(&mut order, i, false);
+                        }
+                    }
+                    crate::barmenu::save(&order);
+                }).hint(hint));
+            }
+            v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
+                crate::barmenu::save(&crate::barmenu::CATALOG.to_vec());
+            }));
+            v
+        }
         _ => vec![
             head(t!("По умолчанию", "Defaults", ja: "既定値", pt: "Padrões", zh: "默认值", es: "Valores predeterminados", de: "Standardwerte", fr: "Valeurs par défaut", tr: "Varsayılanlar", tw: "預設值", ko: "기본값")),
             Row {
@@ -585,6 +615,9 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
                     crate::set_power_shown(true);
                     crate::set_stick(false);
+                    _ = std::fs::remove_file(crate::barmenu::file()); // the menu's order and the lock go back to their own defaults too
+                    _ = std::fs::remove_file(crate::arrange::lock_file());
+                    crate::arrange::LOCK.store(0xFF, Relaxed);
                     second::set_enabled(true);
                     reset_shown();
                     relook(true);
