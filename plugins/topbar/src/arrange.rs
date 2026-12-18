@@ -109,7 +109,7 @@ pub(crate) unsafe fn arrange(kind: barmenu::Item) {
         barmenu::Item::Cascade | barmenu::Item::Stacked | barmenu::Item::SideBySide => kind,
         _ => return,
     };
-    let mut wins = collect();
+    let wins = collect();
     if wins.is_empty() {
         UNDO.take();
         return;

@@ -121,8 +121,8 @@ unsafe fn follow(m: HWND) {
 /// Gives the monitor back to the taskbar it came from and takes the stand-in and the room away. Argus lays its
 /// strip out there again on its own (the taskbar it came from is visible again by then).
 pub(crate) unsafe fn release(hwnd: HWND) {
-    let m = ARGUS.swap(0) as HWND;
-    let home = HOME.swap(0) as HWND;
+    let m = ARGUS.replace(0) as HWND;
+    let home = HOME.replace(0) as HWND;
     SLOT_W.set(0);
     let t = TRAY.get();
     if !t.is_null() {

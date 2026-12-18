@@ -11,7 +11,7 @@
 use super::*;
 use windows::{
     Win32::{
-        Foundation::{POINT, POINTL},
+        Foundation::{POINT, POINTL, HWND},
         Graphics::Gdi::ScreenToClient,
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
@@ -32,36 +32,33 @@ thread_local! {
 /// DragOver comes many times a second.
 unsafe fn hdrop_paths(o: Option<&IDataObject>) -> Vec<String> {
     let Some(o) = o else { return vec![] };
-    (|| -> Option<Vec<String>> {
-        let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-        o.QueryGetData(&fmt).ok()?; // no files: the drop cursor says so already during the drag
-        let mut med: STGMEDIUM = zeroed();
-        o.GetData(&fmt).ok()?;
-        let hd = HDROP(med.u.hGlobal.0);
-        let mut out = Vec::new();
-        for i in 0..DragQueryFileW(hd, u32::MAX, None) {
-            let mut buf = vec![0u16; DragQueryFileW(hd, i, None) as usize + 1];
-            let n = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
-            out.push(String::from_utf16_lossy(&buf[..n]));
-        }
-        ReleaseStgMedium(&mut med); // the medium is OLE's: never DragFinish it
-        Some(out)
-    })()
-    .unwrap_or_default()
+    let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    if o.QueryGetData(&fmt).is_err() { return vec![]; } // no files: the drop cursor says so already during the drag
+    let mut med: STGMEDIUM = zeroed();
+    if o.GetData(&fmt).is_err() { return vec![]; }
+    let hd = HDROP(med.u.hGlobal.0);
+    let mut out = Vec::new();
+    for i in 0..DragQueryFileW(hd, u32::MAX, None) {
+        let mut buf = vec![0u16; DragQueryFileW(hd, i, None) as usize + 1];
+        let n = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
+        out.push(String::from_utf16_lossy(&buf[..n]));
+    }
+    ReleaseStgMedium(&mut med); // the medium is OLE's: never DragFinish it
+    out
 }
 
 /// The bar element under the pointer during a drag: the same hit test a click uses, in the bar's client pixels.
 unsafe fn hit_at(bar: HWND, pt: &POINTL) -> i32 {
     let mut p = POINT { x: pt.x, y: pt.y };
     ScreenToClient(bar, &mut p);
-    hit(bar, p.x, p.y)
+    hit(bar.0, p.x, p.y)
 }
 
 /// Lights the element under the pointer like a hover does. `h` = NONE leaves the bar dark.
 unsafe fn light(bar: HWND, h: i32) {
     let was = HOT.replace(h);
     if was != h {
-        InvalidateRect(bar, null(), 0);
+        InvalidateRect(bar.0, null(), 0);
     }
 }
 
@@ -82,7 +79,7 @@ struct BarDropT { bar: isize, helper: Option<IDropTargetHelper> }
 impl BarDropT {
     /// Both the light and the effect answer the same hit test, so what glows is what a drop would work on.
     unsafe fn offer(&self, has: bool, pt: &POINTL, e: *mut DROPEFFECT) {
-        let bar = self.bar as HWND;
+        let bar = HWND(self.bar as *mut _);
         let h = hit_at(bar, pt);
         light(bar, h);
         unsafe { *e = effect_of(has, h) };
@@ -91,7 +88,7 @@ impl BarDropT {
     /// Files dropped on an app's button open with that app (the shortcut's own arguments stay in front); a
     /// program or a shortcut dropped on the bar pins; Start takes what its own search takes.
     unsafe fn land(&self, o: Option<&IDataObject>, pt: &POINTL, e: *mut DROPEFFECT) {
-        let bar = self.bar as HWND;
+        let bar = HWND(self.bar as *mut _);
         let h = hit_at(bar, pt);
         let files = hdrop_paths(o);
         unsafe { *e = effect_of(!files.is_empty(), h) };
@@ -126,7 +123,7 @@ impl BarDropT {
             }
         }
         press(if h == NONE { 0 } else { h });
-        InvalidateRect(bar, null(), 0);
+        InvalidateRect(bar.0, null(), 0);
     }
 }
 
@@ -155,7 +152,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
     }
     fn DragLeave(&self) -> windows::core::Result<()> {
         DRAG_HAS_FILES.set(false);
-        let bar = self.bar as HWND;
+        let bar = HWND(self.bar as *mut _);
         unsafe { light(bar, NONE) };
         if let Some(h) = &self.helper {
             unsafe { let _ = h.DragLeave(); }
@@ -169,7 +166,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
             unsafe { let _ = h.Drop(obj, &p, *e); }
         }
         unsafe { self.land(o.ok().ok(), pt, e) };
-        let bar = self.bar as HWND;
+        let bar = HWND(self.bar as *mut _);
         unsafe { light(bar, NONE) }; // the pointer's own hover comes back with its next move
         Ok(())
     }
@@ -179,7 +176,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
 unsafe fn open_as(exe: &[u16], params: &[u16]) {
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     unsafe {
-        ShellExecuteW(null_mut(), windows::core::PCWSTR::null(), windows::core::PCWSTR(exe.as_ptr()), windows::core::PCWSTR(params.as_ptr()), windows::core::PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, windows::core::PCWSTR::null(), windows::core::PCWSTR(exe.as_ptr()), windows::core::PCWSTR(params.as_ptr()), windows::core::PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 
@@ -188,17 +185,17 @@ thread_local! {
 }
 
 /// Puts the drop target on the bar. Without OLE initialized nothing breaks: the WM_DROPFILES path stays.
-pub(crate) unsafe fn install(bar: HWND) {
+pub(crate) unsafe fn install(bar: *mut std::ffi::c_void) {
     let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
     let t: IDropTarget = BarDropT { bar: bar as isize, helper }.into();
-    if RegisterDragDrop(HWND(bar as *mut _), &t).is_err() {
+    if RegisterDragDrop(HWND(bar), &t).is_err() {
         return; // a target is already registered (a debug run?): the WM_DROPFILES path keeps working
     }
     INSTALLED.set(true);
 }
 
-pub(crate) unsafe fn uninstall(bar: HWND) {
+pub(crate) unsafe fn uninstall(bar: *mut std::ffi::c_void) {
     if INSTALLED.take() {
-        let _ = RevokeDragDrop(HWND(bar as *mut _));
+        let _ = RevokeDragDrop(HWND(bar));
     }
 }
