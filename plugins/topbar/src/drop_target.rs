@@ -14,8 +14,8 @@ use windows::{
         Foundation::{POINT, POINTL},
         Graphics::Gdi::ScreenToClient,
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject},
-            Ole::{CF_HDROP, DVASPECT_CONTENT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, FORMATETC, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, STGMEDIUM, TYMED_HGLOBAL},
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
+            Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop},
             SystemServices::MODIFIERKEYS_FLAGS,
         },
         UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper},
@@ -132,7 +132,7 @@ impl BarDropT {
 
 impl IDropTarget_Impl for BarDropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let has = !hdrop_paths(o.ok()).is_empty();
+        let has = !hdrop_paths(o.ok().ok()).is_empty();
         DRAG_HAS_FILES.set(has);
         unsafe {
             self.offer(has, pt, e);
@@ -168,7 +168,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe { let _ = h.Drop(obj, &p, *e); }
         }
-        unsafe { self.land(o.ok(), pt, e) };
+        unsafe { self.land(o.ok().ok(), pt, e) };
         let bar = self.bar as HWND;
         unsafe { light(bar, NONE) }; // the pointer's own hover comes back with its next move
         Ok(())
