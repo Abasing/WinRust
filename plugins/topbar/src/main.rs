@@ -52,6 +52,10 @@ mod loose; // which loose .exe files rust-search finds become Start rows: pure, 
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
 mod shelf; // the notch a dock that got out of the way leaves at the bottom edge
+mod barmenu; // the bar's right-click menu: which items it has, in what order
+mod arrange; // the Windows 10 arrangements of the menu: cascade, stacked, side by side, and their undo
+mod drop_target; // files dropped on the bar as an OLE drop target: a file opens with the app under the button
+mod argus; // Argus's taskbar readings, hosted on the bar when its own taskbar is hidden
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
 mod fit;
@@ -940,6 +944,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
             refresh_status();
             note_front();
+            argus::poll(hwnd); // an Argus readings strip is taken over, followed, or given back here
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
                     show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
@@ -969,7 +974,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { d.cur_x = x; if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
-                if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                if !arrange::locked() {
+                    if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                }
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
@@ -1041,8 +1048,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
-                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
-                    save_button_order();
+                    if !arrange::locked() { // "Lock the taskbar" stops the buttons from being dragged into a new order
+                        if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
+                        save_button_order();
+                    }
                 } else if button_key(target).as_ref() == Some(&drag.button) {
                     click(target, true, false);
                 }
@@ -1072,6 +1081,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             lang::stop();
+            drop_target::uninstall(hwnd);
+            argus::release(hwnd);
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
@@ -1252,6 +1263,8 @@ fn main() {
         refresh_lang();
         place(hwnd);
         refresh();
+        drop_target::install(hwnd); // OLE drops: a file on an app's button opens with it; WM_DROPFILES stays as well
+        argus::poll(hwnd); // an Argus readings strip that lost its taskbar is taken over here, before the first paint
         update_remote_fg(GetForegroundWindow());
         quick::refresh();
         announce(); // apps already running re-add their icons to us
