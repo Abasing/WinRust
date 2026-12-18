@@ -1115,6 +1115,12 @@ fn main() {
             shot::edit(std::path::Path::new(&file)); // a picture in the editor a screenshot's notice opens
             return;
         }
+
+        // `topbar --activate <app id>`: the elevated bar starts Store apps through a copy with the user's normal rights
+        if let Some(id) = std::env::args().skip_while(|a| a != activate::ACTIVATE_ARG).nth(1) {
+            activate::activate_as_this_user(&id);
+            return;
+        }
         if std::env::args().any(|a| a == "--shot") {
             SetProcessDPIAware();
             let dc = GetDC(null_mut());
