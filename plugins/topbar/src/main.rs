@@ -738,6 +738,25 @@ unsafe fn bar_layout(hwnd: HWND) -> Layout {
     layout(if vert() { r.bottom } else { r.right })
 }
 
+/// Per-monitor DPI aware (V2): at a display scale change Windows sends WM_DPICHANGED and does not bitmap-stretch the bar.
+unsafe fn dpi_aware() {
+    let _ = winrust_common::dpi::per_monitor_aware_v2();
+}
+
+/// Reads the bar's scale again after a DPI or display change. True when it changed.
+unsafe fn refresh_scale(hwnd: HWND) -> bool {
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+    if dpi == 0 {
+        return false;
+    }
+    let s = dpi as f32 / 96.0;
+    if (s - SCALE.get()).abs() < 0.001 {
+        return false;
+    }
+    SCALE.set(s);
+    true
+}
+
 /// Registers the bar as an appbar with explorer (again after explorer restarts: its list starts empty).
 unsafe fn appbar_new(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
@@ -858,6 +877,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 44 => edge_watch(hwnd),
+        WM_TIMER if wp == 11 => {
+            KillTimer(hwnd, 11);
+            if !work_area_drifted() {
+                reset_drift_gate(); // the correction held: the next drift is a new event, not Explorer fighting back
+            }
+        }
+        WM_TIMER if wp == 12 => {
+            // Explorer broadcasts SPI_SETWORKAREA several times while a fullscreen app or capture overlay opens and
+            // closes: fuse the burst into one correction instead of spending the whole budget on one transition
+            KillTimer(hwnd, 12);
+            if work_area_drifted() && may_fix_drift() {
+                fix_work_area_drift(hwnd);
+                SetTimer(hwnd, 11, 350, None);
+            }
+        }
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
             let (tid, before, next) = LANG_TRY.get();
@@ -943,7 +977,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             second::follow_hidden(); // a display taken off or put back on the list in rust-settings
             hide_taskbar_if_shown();
-            if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
+            if work_area_drifted() {
+                if may_fix_drift() {
+                    fix_work_area_drift(hwnd);
+                    SetTimer(hwnd, 11, 350, None); // 11: check the correction held before giving the burst a new budget
+                }
+            } else {
+                reset_drift_gate();
+                refit_strays();
+            }
             refresh_status();
             note_front();
             argus::poll(hwnd); // an Argus readings strip is taken over, followed, or given back here
@@ -1064,12 +1106,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
-            } else if wp == ABN_POSCHANGED as usize && work_area_drifted() && may_fix_drift() {
-                place(hwnd);
+            } else if wp == ABN_POSCHANGED as usize && work_area_drifted() {
+                SetTimer(hwnd, 12, 150, None);
             }
         }
         WM_DISPLAYCHANGE => {
             liquid::refresh(hwnd);
+            refresh_scale(hwnd);
             reset_drift_gate();
             DISPLAY_AT.set(now_ms());
             place(hwnd);
@@ -1078,8 +1121,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETTINGCHANGE if wp == 0x14 && mac_dock() => {
             SetTimer(hwnd, 43, 700, None);
         }
+
+        WM_DPICHANGED => {
+            // the display scale changed while the bar is running: it is per-monitor DPI aware, so it has to draw at
+            // the new scale itself (the bar height, fonts, work area and the maximized windows all follow)
+            refresh_scale(hwnd);
+            place(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
-            if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
+            SetTimer(hwnd, 12, 150, None); // see timer 12: bursts of work-area notices are one event
         }
         WM_DESTROY => {
             lang::stop();
@@ -1123,7 +1174,7 @@ fn main() {
             return;
         }
         if std::env::args().any(|a| a == "--shot") {
-            SetProcessDPIAware();
+            dpi_aware();
             let dc = GetDC(null_mut());
             SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
             ReleaseDC(null_mut(), dc);
@@ -1142,7 +1193,7 @@ fn main() {
             return;
         }
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
-            SetProcessDPIAware();
+            dpi_aware();
             let catalog = (p == "start").then(|| thread::Builder::new().spawn(fly::load_apps));
             winrust_common::style::load_private_fonts();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
@@ -1207,7 +1258,7 @@ fn main() {
         winrust_common::style::load_private_fonts(); // Inter for the macOS style, when it ships next to the exe
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
-        SetProcessDPIAware();
+        dpi_aware();
         let dc = GetDC(null_mut());
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), dc);
@@ -1590,10 +1641,14 @@ mod tests {
 
     #[test]
     fn work_area_fights_end() {
-        let mut g = (0, 0);
-        let ok: Vec<bool> = (0..5).map(|i| { let (n, ok) = super::drift_gate(g, 1000 + i); g = n; ok }).collect();
+        let mut g = (0, 0, 0);
+        let ok: Vec<bool> = (0..5).map(|i| { let (n, ok) = super::drift_gate(g, 1000 + i * 1000); g = n; ok }).collect();
         assert_eq!(ok, [true, true, true, false, false]);
         assert!(super::drift_gate(g, 70_000).1);
+        // a drift after the work area stayed right for longer than a burst is a new event and is fixed at once
+        let (g, ok) = super::drift_gate((10_000, 13_000, 3), 16_000);
+        assert!(ok);
+        assert_eq!(g, (16_000, 16_000, 1));
     }
 
     #[test]

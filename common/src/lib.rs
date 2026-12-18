@@ -14,6 +14,7 @@ use std::{
 pub mod audio;
 pub mod bar_displays;
 pub mod desktop;
+pub mod dpi;
 pub mod eco;
 pub mod fg;
 pub mod files;

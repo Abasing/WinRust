@@ -20,6 +20,11 @@ use windows_sys::Win32::{
 pub static DONE: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// True while the region clipper's full-screen overlay is up (its capture owns the screen for that moment).
+pub fn active() -> bool {
+    BUSY.load(Relaxed)
+}
+
 struct St {
     orig: HBITMAP,
     dim: HBITMAP,
