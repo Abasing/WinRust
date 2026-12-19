@@ -270,8 +270,8 @@ static USAGE: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None); // launche
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock, GroupClick, DragCancel }
-pub(crate) const OPTS: [(Opt, &str); 44] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock, GroupClick, DragCancel, CompactStats }
+pub(crate) const OPTS: [(Opt, &str); 45] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -316,6 +316,7 @@ pub(crate) const OPTS: [(Opt, &str); 44] = [
     (Opt::FloatDock, "topbar-float-dock.txt"), // 1: the bar floats over full-screen windows; its entry sits at its variant's own index
     (Opt::GroupClick, "topbar-group-click.txt"), // grouped button left-click: 0 previews (the click toggle), 1 last active (minimize), 2 last active (cycle)
     (Opt::DragCancel, "topbar-drag-cancel.txt"), // a drag over the bar is cancelled by: 0 the right button (the default), 1 the middle button, 2 never
+    (Opt::CompactStats, "topbar-compact-stats.txt"), // 1: the CPU and RAM pills share one pill, CPU over RAM, so the row keeps its air
 ];
 
 thread_local! {
@@ -868,7 +869,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 thumbs::hide_preview(); // another app's
                 let cx = tip_cx(&bar_layout(hwnd), h);
-                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx);
+                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx, false);
                 if h >= 1 {
                     SetTimer(hwnd, 42, 900, None);
                 }
@@ -882,7 +883,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // an app button with windows shows their live previews (#92), anything else its tip
                 if !thumbs::show_preview(h, cx) {
                     thumbs::hide_preview();
-                    show_tip(tip_text(h), cx);
+                    show_tip(tip_text(h), cx, false);
                 }
             }
         }
@@ -970,7 +971,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 island::note(&n.app, &n.text);
             }
             let text = fresh.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
-            if !text.is_empty() && !fly::any_open() && show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK)) {
+            if !text.is_empty() && !fly::any_open() && show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK), false) {
                 SetTimer(hwnd, 6, 6000, None);
             }
         }
@@ -987,7 +988,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         VOLKEY => {
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
             KillTimer(hwnd, 2);
-            if show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I)) {
+            if show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
                 SetTimer(hwnd, 6, 1200, None);
             }
             InvalidateRect(hwnd, null(), 0);
@@ -1027,7 +1028,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             argus::poll(hwnd); // an Argus readings strip is taken over, followed, or given back here
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
-                    show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
+                    show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER), false);
                 }
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window.
                 // Only that strip is repainted: a pill keeps its width, so nothing else on the bar has to move (#466)
@@ -1086,7 +1087,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
             KillTimer(hwnd, 2);
-            if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I)) {
+            if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
                 SetTimer(hwnd, 6, 1200, None); // and the level shows above it for a moment
             }
             InvalidateRect(hwnd, null(), 0);

@@ -257,7 +257,7 @@ pub(crate) unsafe fn screenshot_notice(bar: HWND, window: bool) {
 
 unsafe fn say(bar: HWND, msg: String) {
     KillTimer(bar, 2);
-    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2) {
+    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2, false) {
         SetTimer(bar, 6, 2500, None); // timer 6 hides the tip
     }
 }
@@ -266,17 +266,23 @@ thread_local! {
     static NOTICE: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; // the picture the notice on screen opens
 }
 
-/// A picture was taken (`path`, "" when it is on the clipboard only): say so above the bar. While the notice is up, a click on it
-/// opens the picture for editing, before it is pasted or sent anywhere.
+/// What each button on the screenshot's notice does.
+#[derive(Clone, Copy)]
+pub(crate) enum NoticeBtn { Folder, Copy, Close }
+pub(crate) const NOTICE_BTNS: [NoticeBtn; 3] = [NoticeBtn::Folder, NoticeBtn::Copy, NoticeBtn::Close];
+
+/// A picture was taken (`path`, "" when it is on the clipboard only): say so above the bar, with its row of
+/// buttons when a file exists. While the notice is up, a click on its text opens the picture for editing,
+/// before it is pasted or sent anywhere.
 unsafe fn notice(bar: HWND, path: &str, plain: String) {
     let file = PathBuf::from(path);
     let can = !path.is_empty() && file.is_file();
     let msg = if can { plain + "\n" + t!("Нажмите, чтобы изменить", "Click to edit") } else { plain };
     forget_notice();
     hide_tip(bar);
-    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2) {
+    if show_tip(msg, GetSystemMetrics(SM_CXSCREEN) / 2, can) {
         NOTICE.set(can.then_some(file));
-        SetTimer(bar, 6, if can { 5000 } else { 2500 }, None); // timer 6 hides the tip
+        SetTimer(bar, 6, if can { 8000 } else { 2500 }, None); // timer 6 hides the tip
     }
 }
 
@@ -302,6 +308,59 @@ pub(crate) unsafe fn notice_click(bar: HWND) {
             edit(&file);
         }
     }
+}
+
+/// The notice goes quietly (its Close, or an action that says its own thing after).
+unsafe fn drop_notice(bar: HWND) {
+    NOTICE.set(None);
+    KillTimer(bar, 6);
+    hide_tip(bar);
+}
+
+/// A button on the notice was pressed: open the folder with the picture picked out, put the picture on the
+/// clipboard again, or just close the notice.
+pub(crate) unsafe fn notice_btn(bar: HWND, b: NoticeBtn) {
+    let Some(file) = NOTICE.with_borrow(|n| n.clone()) else { return };
+    match b {
+        NoticeBtn::Folder => {
+            // explorer.exe /select: the folder opens with the new picture highlighted; folder windows are hosted
+            // by the user's own shell, so the bar's elevation does not spread to them
+            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), wide(&format!("/select,\"{}\"", file.to_string_lossy())).as_ptr(), null(), SW_SHOWNORMAL);
+        }
+        NoticeBtn::Copy => {
+            if copy_image(&file) {
+                drop_notice(bar);
+                say(bar, t!("Снимок на буфере обмена", "Copied to the clipboard", ja: "クリップボードにコピーしました", pt: "Copiado para a área de transferência", zh: "已复制到剪贴板", es: "Copiado al portapapeles", de: "In die Zwischenablage kopiert", fr: "Copié dans le presse-papiers", tr: "Panoya kopyalandı", tw: "已複製到剪貼簿", ko: "클립보드에 복사됨").to_string());
+            }
+        }
+        NoticeBtn::Close => drop_notice(bar),
+    }
+}
+
+/// Puts a picture file on the clipboard as a bitmap (which the clipboard then owns).
+unsafe fn copy_image(file: &std::path::Path) -> bool {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateBitmapFromFile, GdipCreateHBITMAPFromBitmap, GdipDisposeImage, GpBitmap};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    let mut bm: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromFile(wide(&file.to_string_lossy()).as_ptr(), &mut bm) != 0 || bm.is_null() {
+        return false;
+    }
+    let mut hb: HBITMAP = null_mut();
+    let ok = GdipCreateHBITMAPFromBitmap(bm as _, &mut hb, 0xFF00_0000) == 0 && !hb.is_null();
+    GdipDisposeImage(bm as _);
+    if !ok {
+        return false;
+    }
+    let mut ok = false;
+    if OpenClipboard(null_mut()) != 0 {
+        EmptyClipboard();
+        ok = !SetClipboardData(2, hb as _).is_null(); // CF_BITMAP: the clipboard owns the bitmap from here on
+        CloseClipboard();
+    }
+    if !ok {
+        DeleteObject(hb);
+    }
+    ok
 }
 
 /// Opens a picture for editing: in Snipping Tool (its window is made for marking a screenshot up, copying and sharing
