@@ -80,15 +80,27 @@ pub(crate) fn parse(text: &str) -> Vec<Item> {
             named.push((on, k));
         }
     }
-    let mut v: Vec<Item> = Vec::new();
+    // the first mention decides the place, the last one decides whether the item shows at all
+    let mut seen: Vec<Item> = Vec::new();
+    let mut on_last: Vec<bool> = Vec::new();
     for (on, k) in &named {
         let it = from_key(k).unwrap();
-        if *on && !v.contains(&it) {
-            v.push(it);
+        match seen.iter().position(|&x| x == it) {
+            Some(p) => on_last[p] = *on,
+            None => {
+                seen.push(it);
+                on_last.push(*on);
+            }
+        }
+    }
+    let mut v: Vec<Item> = Vec::new();
+    for (p, _) in seen.iter().enumerate() {
+        if on_last[p] {
+            v.push(seen[p]);
         }
     }
     for i in CATALOG {
-        if !named.iter().any(|(_, k)| *k == key(i)) {
+        if !seen.contains(&i) {
             v.push(i);
         }
     }
@@ -129,8 +141,9 @@ pub(crate) fn shifted(order: &mut [Item], i: Item, up: bool) -> bool {
     if n < 2 {
         return true;
     }
-    let to = if up { (p + n - 1) % n } else { (p + 1) % n };
-    order.swap(p, to);
+    let item = order.remove(p); // taken out and put back one place over, so the others follow it
+    let to = if up { if p == 0 { n - 1 } else { p - 1 } } else { if p == n - 1 { 0 } else { p + 1 } };
+    order.insert(to.min(order.len()), item);
     true
 }
 

@@ -83,11 +83,11 @@ unsafe extern "system" fn keep(w: HWND, lp: isize) -> i32 {
 /// height further down and right, so each title bar stays visible; the offset shrinks when there are too many
 /// windows to keep the last one's frame at least a quarter of the work area.
 pub(crate) fn cascade_rect(work: [i32; 4], i: i32, n: i32, dx: i32, dy: i32) -> [i32; 2] {
-    let (w, h) = (work[2] - work[0], work[3] - work[1]);
+    let w = work[2] - work[0];
     let steps = (n - 1).max(1);
-    let dx = dx.min(w.max(1) / 2 / steps).max(0);
-    let dy = dy.min(h.max(1) / 2 / steps).max(0);
-    [work[0] + i * dx, work[1] + i * dy]
+    // one step for both axes: the cascade stays a diagonal, x and y shrink together
+    let step = dx.max(0).min(dy.max(0)).min(w.max(1) / 2 / steps);
+    [work[0] + i * step, work[1] + i * step]
 }
 
 /// Stacked: n full-width bands; side by side: n full-height columns. The last one takes what a rounding left.
