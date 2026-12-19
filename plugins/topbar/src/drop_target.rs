@@ -26,11 +26,17 @@ use windows::{
 thread_local! {
     static DRAG_HAS_FILES: Cell<bool> = const { Cell::new(false) }; // what the drag offers, asked once on the way in
     static DRAG_HIT: Cell<i32> = const { Cell::new(NONE) }; // the element the drag is over: this target's DragOver keeps it fresh
+    static CANCEL_FRESH: Cell<bool> = const { Cell::new(true) }; // false once the cancel was sent, until the button comes back up
 }
 
 /// How long a drag rests on one app button before its app comes forward. A rest, not the first touch: sweeping
-/// across the bar with a file in hand must not yank every window it passes over to the front.
-const BRING_REST_MS: u32 = 300;
+/// across the bar with a file in hand must not yank every window it passes over to the front. 150 ms: the report
+/// read the first 300 ms as the bar taking forever (#265).
+const BRING_REST_MS: u32 = 150;
+
+/// The tick of timer 46 while a drag is over the bar: the jobs that must keep running while the pointer holds
+/// still, because DragOver only answers while it moves.
+const DRAG_TICK_MS: u32 = 30;
 
 /// The drag resting on an app button brings that app forward (#265). Armed here, off the drop target's own
 /// DragOver, which answers at once: the 1 s poll behind drag_hover() answered 1-2 s late, which read as the bar
@@ -148,15 +154,19 @@ impl BarDropT {
 
 impl IDropTarget_Impl for BarDropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
-        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // a new drag: whatever rest the last one left pending says nothing about it
+        let bar = HWND(self.bar as *mut _);
+        unsafe { KillTimer(bar.0, 45) }; // a new drag: whatever rest the last one left pending says nothing about it
         DRAG_HIT.set(NONE);
+        CANCEL_FRESH.set(true); // a new drag: its first press of the cancel button is a real one
         let has = unsafe { !hdrop_paths(o.ok().ok()).is_empty() };
         DRAG_HAS_FILES.set(has);
         unsafe {
+            SetTimer(bar.0, 46, DRAG_TICK_MS, None); // the tick: the drag picture stays above the bar, the cancel is polled
+            raise_drag_picture(); // the picture may already be under the bar from the slide that welcomed it
             self.offer(has, pt, e);
             if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
                 let p = POINT { x: pt.x, y: pt.y };
-                let _ = h.DragEnter(HWND(self.bar as *mut _), obj, &p, *e);
+                let _ = h.DragEnter(bar, obj, &p, *e);
             }
         }
         Ok(())
@@ -175,7 +185,10 @@ impl IDropTarget_Impl for BarDropT_Impl {
         DRAG_HAS_FILES.set(false);
         let bar = HWND(self.bar as *mut _);
         DRAG_HIT.set(NONE);
-        unsafe { KillTimer(bar.0, 45) }; // the drag left the bar: no window comes up on its behalf
+        unsafe {
+            KillTimer(bar.0, 45); // the drag left the bar: no window comes up on its behalf
+            KillTimer(bar.0, 46); // and the tick's picture and cancel work are done with it
+        }
         unsafe { light(bar, NONE) };
         if let Some(h) = &self.helper {
             unsafe { let _ = h.DragLeave(); }
@@ -185,13 +198,16 @@ impl IDropTarget_Impl for BarDropT_Impl {
     fn Drop(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
         DRAG_HAS_FILES.set(false);
         DRAG_HIT.set(NONE);
-        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // the drop itself decides what happens; the release ends the rest
+        let bar = HWND(self.bar as *mut _);
+        unsafe {
+            KillTimer(bar.0, 45); // the drop itself decides what happens; the release ends the rest
+            KillTimer(bar.0, 46);
+        }
         if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe { let _ = h.Drop(obj, &p, *e); }
         }
         unsafe { self.land(o.ok().ok(), pt, e) };
-        let bar = HWND(self.bar as *mut _);
         unsafe { light(bar, NONE) }; // the pointer's own hover comes back with its next move
         Ok(())
     }
@@ -237,4 +253,46 @@ pub(crate) unsafe fn bring_rest(bar: *mut std::ffi::c_void) {
     if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) {
         bring(w);
     }
+}
+
+/// Timer 46 on the bar (armed in DragEnter, killed on DragLeave and Drop): while a drag is over the bar, the
+/// shell's picture of it stays above the bar and the cancel button is polled. Runs while the pointer holds
+/// still, which DragOver never sees.
+pub(crate) unsafe fn drag_tick() {
+    raise_drag_picture();
+    cancel_check();
+}
+
+/// A drag is drawn by the shell on its own window (`SysDragImage`/`SysDragImage32`), and the bar answers every
+/// slide and fullscreen transition by re-asserting topmost — among topmost windows the newest raise wins, so
+/// the picture sinks under the bar and only the arrow survives. The tick puts the picture back on top; no drag
+/// in the air means FindWindow misses the window and nothing happens.
+unsafe fn raise_drag_picture() {
+    for cls in ["SysDragImage32", "SysDragImage"] {
+        let w = FindWindowW(wide(cls).as_ptr(), null());
+        if !w.is_null() {
+            SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            break;
+        }
+    }
+}
+
+/// The cancel button over the bar (`Opt::DragCancel`: the right one by default, the middle one or never as
+/// chosen in Bar settings → Windows). The drag loop holds the mouse, so a press never reaches the bar as a
+/// message: it is polled here on the tick, and a press ends the drag the way Esc does — the key is sent for it.
+unsafe fn cancel_check() {
+    let set = opt(Opt::DragCancel);
+    if set == 2 {
+        return; // the cancel is off
+    }
+    let vk = if set == 1 { VK_MBUTTON } else { VK_RBUTTON };
+    if GetAsyncKeyState(vk as i32) >= 0 {
+        CANCEL_FRESH.set(true); // the button is up: its next press is a real one
+        return;
+    }
+    if !CANCEL_FRESH.replace(false) {
+        return; // this press already sent its Esc
+    }
+    keybd_event(VK_ESCAPE as u8, 0, 0, 0);
+    keybd_event(VK_ESCAPE as u8, 0, KEYEVENTF_KEYUP, 0);
 }

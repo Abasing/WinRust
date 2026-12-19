@@ -21,12 +21,23 @@ pub fn nearest(v: u32) -> i32 {
         .unwrap_or(24) as i32
 }
 
+/// A file value the settings never write (the smallest offered size is 16): the option tables of v0.8.6-pre.12
+/// and pre.13 sat one slot off their enum, so toggles wrote their 1 and 2 into the size file, and a 1 read as the
+/// nearest offered size, 16 px — tiny icons, and a size row with nothing selected. Those read as Auto again.
+pub fn sanitized(setting: u32) -> u32 {
+    if setting > 0 && setting < APP_ICON_SIZES[0] {
+        0
+    } else {
+        setting
+    }
+}
+
 /// The app icon's size in logical px, before the display scale: follows the bar size when
 /// `setting` is 0 (Auto), else the chosen size rounded to the nearest one offered.
 /// `icons_pct` is the general "Icons" percentage; see the module comment for why Auto ignores it.
 pub fn logical(bar_size: u8, icons_pct: u8, setting: u32) -> i32 {
     let _ = icons_pct; // the general "Icons" percentage is for the bar's other symbols, not the app icon
-    match setting {
+    match sanitized(setting) {
         0 => AUTO[bar_size as usize % AUTO.len()],
         px => nearest(px),
     }
@@ -53,5 +64,16 @@ mod tests {
         assert_eq!(logical(1, 60, 21), 20); // nearest
         assert_eq!(logical(1, 60, 30), 28); // a tie keeps the first
         assert_eq!(logical(1, 60, 99), 32);
+    }
+
+    #[test]
+    fn a_stray_toggle_value_in_the_size_file_reads_as_auto() {
+        // nothing the size row offers is smaller than 16, so 1..15 can only be a stray write from the crossed tables
+        assert_eq!(logical(1, 60, 1), 24);
+        assert_eq!(logical(1, 60, 2), 24);
+        assert_eq!(logical(1, 60, 15), 24);
+        // every offered size still reads as itself
+        assert_eq!(logical(1, 60, 16), 16);
+        assert_eq!(logical(2, 60, 32), 32);
     }
 }
