@@ -6,6 +6,7 @@ use super::*;
 thread_local! {
     pub(super) static TIPWND: Cell<HWND> = const { Cell::new(null_mut()) };
     pub(super) static TIP: RefCell<String> = const { RefCell::new(String::new()) };
+    pub(super) static TIP_BTNS: RefCell<Vec<(RECT, shot::NoticeBtn)>> = const { RefCell::new(Vec::new()) }; // the notice's buttons and their rects
     pub(super) static TRAY_MENU_OWNER: Cell<u32> = const { Cell::new(0) };
     pub(super) static TF_ANIM: Cell<(u64, i32, i32)> = const { Cell::new((0, 0, 0)) }; // tray flyout: when it opened, its final x, y
     pub(super) static FHOT: Cell<i32> = const { Cell::new(-1) };
@@ -309,17 +310,57 @@ pub(super) unsafe fn tip_font() -> HFONT {
     CreateFontW(-sc(12), 0, 0, 0, if mac() { 500 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr())
 }
 
+/// What each button on the screenshot's notice says.
+fn notice_label(b: shot::NoticeBtn) -> String {
+    match b {
+        shot::NoticeBtn::Folder => t!("Открыть папку", "Open folder", ja: "フォルダーを開く", pt: "Abrir pasta", zh: "打开文件夹", es: "Abrir carpeta", de: "Ordner öffnen", fr: "Ouvrir le dossier", tr: "Klasörü aç", tw: "開啟資料夾", ko: "폴더 열기").to_string(),
+        shot::NoticeBtn::Copy => t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製", ko: "복사").to_string(),
+        shot::NoticeBtn::Close => t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉", ko: "닫기").to_string(),
+    }
+}
+
+/// The point a click arrived at, in the tip's client pixels (from WM_LBUTTONUP's lParam).
+fn tip_xy(lp: LPARAM) -> (i32, i32) {
+    let l = lp as usize;
+    (((l & 0xFFFF) as u16) as i16 as i32, (((l >> 16) & 0xFFFF) as u16) as i16 as i32)
+}
+
+/// The notice's button under the point, if any.
+fn notice_btn_at(x: i32, y: i32) -> Option<shot::NoticeBtn> {
+    TIP_BTNS.with_borrow(|b| b.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, b)| *b))
+}
+
+/// The notice's buttons: a small pill each, the same style as the bar's widget pills.
+unsafe fn paint_notice_buttons(dc: HDC) {
+    let btns = TIP_BTNS.with_borrow(|b| b.clone());
+    for (rc, b) in &btns {
+        fill(dc, *rc, pal().line, sc(8));
+        let inner = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 };
+        fill(dc, inner, mix(pal().bg, pal().hover, 0.8), sc(8));
+        text(dc, &notice_label(*b), inner, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
 pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if shot::notice_on() {
-        // the notice of a screenshot: a click opens the picture for editing
+        // the notice of a screenshot: a click on its text opens the picture for editing, a button acts
         match msg {
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
             WM_SETCURSOR => {
-                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                // WM_SETCURSOR's lParam is a hit-test code, not a point: ask the cursor where it is
+                let mut p: POINT = zeroed();
+                GetCursorPos(&mut p);
+                ScreenToClient(hwnd, &mut p);
+                SetCursor(LoadCursorW(null_mut(), if notice_btn_at(p.x, p.y).is_some() { IDC_ARROW } else { IDC_HAND }));
                 return 1;
             }
             WM_LBUTTONUP => {
-                shot::notice_click(BAR.load(Relaxed) as HWND);
+                let bar = BAR.load(Relaxed) as HWND;
+                let (x, y) = tip_xy(lp);
+                match notice_btn_at(x, y) {
+                    Some(b) => shot::notice_btn(bar, b),
+                    None => shot::notice_click(bar),
+                }
                 return 0;
             }
             _ => {}
@@ -342,10 +383,12 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, pal().text);
-        let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
+        let btns = TIP_BTNS.with_borrow(|b| !b.is_empty());
+        let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: if btns { r.bottom - sc(38) } else { r.bottom - sc(5) } };
         TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_CENTER | DT_NOPREFIX | DT_WORDBREAK));
         SelectObject(dc, of);
         DeleteObject(f);
+        paint_notice_buttons(dc);
         liquid::present(hwnd, dc, bits, r.right, r.bottom);
         SelectObject(dc, old);
         DeleteObject(bmp);
@@ -362,10 +405,12 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     let of = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, pal().text);
-    let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
+    let btns = TIP_BTNS.with_borrow(|b| !b.is_empty());
+    let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: if btns { r.bottom - sc(38) } else { r.bottom - sc(5) } };
     TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
     SelectObject(dc, of);
     DeleteObject(f);
+    paint_notice_buttons(dc);
     EndPaint(hwnd, &ps);
     0
 }
@@ -443,9 +488,11 @@ unsafe fn tip_suppressed() -> bool {
     (!bar.is_null() && fullscreen_now(bar)) || quns_fullscreen()
 }
 
-/// Shows `s` in a small rounded popup above the bar, centered on screen x `cx`. Returns false when suppressed or empty.
-pub(super) unsafe fn show_tip(s: String, cx: i32) -> bool {
+/// Shows `s` in a small rounded popup above the bar, centered on screen x `cx`. `buttons`: the screenshot
+/// notice's row (Open folder, Copy, Close) goes under the text. Returns false when suppressed or empty.
+pub(super) unsafe fn show_tip(s: String, cx: i32, buttons: bool) -> bool {
     let tw = TIPWND.get();
+    TIP_BTNS.set(Vec::new());
     if s.is_empty() || tw.is_null() || tip_suppressed() {
         return false;
     }
@@ -454,10 +501,31 @@ pub(super) unsafe fn show_tip(s: String, cx: i32) -> bool {
     let of = SelectObject(dc, f);
     let mut r = RECT { left: 0, top: 0, right: sc(280), bottom: 0 };
     DrawTextW(dc, wide(&s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
+    let (mut w, mut h) = (r.right + sc(16), r.bottom + sc(10));
+    if buttons {
+        // the notice's buttons: measured at their own text, centred as a row under the message
+        let mut btns = Vec::new();
+        let (bh, gap) = (sc(24), sc(8));
+        let mut widths = Vec::new();
+        for b in shot::NOTICE_BTNS {
+            let mut br = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            DrawTextW(dc, wide(notice_label(b).as_str()).as_ptr(), -1, &mut br, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+            widths.push(br.right + sc(20));
+        }
+        let row_w = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0);
+        let mut bx = (w.max(row_w + sc(16)) - row_w) / 2;
+        let by = h + sc(7);
+        for (b, bw) in shot::NOTICE_BTNS.iter().zip(&widths) {
+            btns.push((RECT { left: bx, top: by, right: bx + *bw, bottom: by + bh }, *b));
+            bx += *bw + gap;
+        }
+        w = w.max(row_w + sc(16));
+        h = by + bh + sc(5);
+        TIP_BTNS.set(btns);
+    }
     SelectObject(dc, of);
     DeleteObject(f);
     ReleaseDC(tw, dc);
-    let (w, h) = (r.right + sc(16), r.bottom + sc(10));
     TIP.set(s);
     if mac() {
         SetWindowRgn(tw, null_mut(), 1);
@@ -512,6 +580,7 @@ pub(super) unsafe fn hide_tip(bar: HWND) {
         return; // a screenshot's notice stays its time: the pointer may cross the dock on its way to it
     }
     KillTimer(bar, 6);
+    TIP_BTNS.set(Vec::new());
     let tw = TIPWND.get();
     if !tw.is_null() && IsWindowVisible(tw) != 0 {
         ShowWindow(tw, SW_HIDE);
