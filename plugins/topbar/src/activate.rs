@@ -154,30 +154,28 @@ pub(super) unsafe fn msix_app_id(lnk: &str) -> Option<String> {
 }
 
 /// Starts a Store app by its app id. false = it did not start (the caller falls back to explorer).
-/// A packaged desktop app runs with the rights of whoever activates it, so from the elevated bar it ran as admin: new Teams
-/// then shows only "We've run into an issue" (its WebView2 fails with 0x80070490). The elevated bar therefore hands the
-/// call to a copy of itself that has the desktop user's normal token (`--activate`).
+/// The activation manager starts the app with the CALLER's token. The bar runs elevated (the logon task), so a Store app
+/// opened from it (Terminal, Notepad) came up as administrator, and an elevated app cannot receive files dragged in
+/// from normal windows (UIPI). Elevated, the bar therefore has `topbar --activate <id>` do it with the desktop user's token.
+/// Never with the bar's admin token: when the helper cannot start, false lets the caller's own fallback run.
 pub(super) unsafe fn activate_app(aumid: &str) -> bool {
-    if winrust_common::proc::elevated() && std::env::current_exe().is_ok_and(|me| winrust_common::launch::executable_args(&me, &[ACTIVATE_ARG, aumid])) {
-        return true;
+    if winrust_common::proc::elevated() {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        AllowSetForegroundWindow(u32::MAX); // ASFW_ANY: the helper's app has to come to the front
+        return winrust_common::launch::executable_args(&exe, &["--activate", aumid]);
     }
-    activate_app_here(aumid)
+    activate_here(aumid)
 }
 
-/// `topbar --activate <app id>`: see `activate_app`.
-pub(super) const ACTIVATE_ARG: &str = "--activate";
-
-/// What the `--activate` copy does: start the app with the rights it has itself, never handing on again (a "basic user"
-/// token from `runas /trustlevel` still calls itself elevated). Explorer is the fallback, as it is for the bar.
-pub(super) unsafe fn activate_as_this_user(aumid: &str) {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    AllowSetForegroundWindow(u32::MAX); // ASFW_ANY: the app may come to the front
-    if !activate_app_here(aumid) {
-        let _ = Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{aumid}")).spawn();
-    }
+/// `topbar --activate <app id>`: the app id after the flag, None without one.
+pub(super) fn activate_request(args: &[String]) -> Option<&str> {
+    let i = args.iter().position(|a| a == "--activate")?;
+    args.get(i + 1).map(String::as_str).filter(|id| !id.trim().is_empty())
 }
 
-unsafe fn activate_app_here(aumid: &str) -> bool {
+/// Starts a Store app with this process's own token.
+pub(super) unsafe fn activate_here(aumid: &str) -> bool {
+
     use windows::Win32::UI::Shell::{ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager};
     CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
         .and_then(|m| m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0)))
@@ -224,5 +222,20 @@ pub(super) unsafe fn open(path: &[u16]) {
     // host and does not become a shell or raise a taskbar.
     if Command::new("explorer.exe").arg(&p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_gets_the_app_id_after_its_flag() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate", "Pkg_8wekyb3d8bbwe!App"])), Some("Pkg_8wekyb3d8bbwe!App"));
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate"])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate", " "])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe"])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe", "--preview", "menu"])), None);
     }
 }
