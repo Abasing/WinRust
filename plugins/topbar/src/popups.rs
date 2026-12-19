@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static TIPWND: Cell<HWND> = const { Cell::new(null_mut()) };
     pub(super) static TIP: RefCell<String> = const { RefCell::new(String::new()) };
     pub(super) static TIP_BTNS: RefCell<Vec<(RECT, shot::NoticeBtn)>> = const { RefCell::new(Vec::new()) }; // the notice's buttons and their rects
+    pub(super) static TIP_THUMB: RefCell<Option<(String, HBITMAP)>> = const { RefCell::new(None) }; // the notice's picture, loaded once per file
     pub(super) static TRAY_MENU_OWNER: Cell<u32> = const { Cell::new(0) };
     pub(super) static TF_ANIM: Cell<(u64, i32, i32)> = const { Cell::new((0, 0, 0)) }; // tray flyout: when it opened, its final x, y
     pub(super) static FHOT: Cell<i32> = const { Cell::new(-1) };
@@ -310,12 +311,14 @@ pub(super) unsafe fn tip_font() -> HFONT {
     CreateFontW(-sc(12), 0, 0, 0, if mac() { 500 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr())
 }
 
-/// What each button on the screenshot's notice says.
+/// What each button on the screenshot's notice says (the ‹ › arrows say nothing: they are glyphs).
 fn notice_label(b: shot::NoticeBtn) -> String {
     match b {
         shot::NoticeBtn::Folder => t!("Открыть папку", "Open folder", ja: "フォルダーを開く", pt: "Abrir pasta", zh: "打开文件夹", es: "Abrir carpeta", de: "Ordner öffnen", fr: "Ouvrir le dossier", tr: "Klasörü aç", tw: "開啟資料夾", ko: "폴더 열기").to_string(),
         shot::NoticeBtn::Copy => t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製", ko: "복사").to_string(),
+        shot::NoticeBtn::Edit => t!("Изменить", "Edit", ja: "編集", pt: "Editar", zh: "编辑", es: "Editar", de: "Bearbeiten", fr: "Modifier", tr: "Düzenle", tw: "編輯", ko: "편집").to_string(),
         shot::NoticeBtn::Close => t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉", ko: "닫기").to_string(),
+        shot::NoticeBtn::Prev | shot::NoticeBtn::Next => String::new(),
     }
 }
 
@@ -330,15 +333,243 @@ fn notice_btn_at(x: i32, y: i32) -> Option<shot::NoticeBtn> {
     TIP_BTNS.with_borrow(|b| b.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, b)| *b))
 }
 
-/// The notice's buttons: a small pill each, the same style as the bar's widget pills.
-unsafe fn paint_notice_buttons(dc: HDC) {
-    let btns = TIP_BTNS.with_borrow(|b| b.clone());
-    for (rc, b) in &btns {
-        fill(dc, *rc, pal().line, sc(8));
-        let inner = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 };
-        fill(dc, inner, mix(pal().bg, pal().hover, 0.8), sc(8));
-        text(dc, &notice_label(*b), inner, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+/// The notice's button under the pointer right now: the bar styles it live as its fade line ticks.
+unsafe fn hot_notice_btn() -> Option<shot::NoticeBtn> {
+    let tw = TIPWND.get();
+    if tw.is_null() || IsWindowVisible(tw) == 0 {
+        return None;
     }
+    let mut p: POINT = zeroed();
+    GetCursorPos(&mut p);
+    ScreenToClient(tw, &mut p);
+    notice_btn_at(p.x, p.y)
+}
+
+/// The pointer is over the tip window: a notice holds its fade while it is.
+pub(super) fn pointer_on_tip() -> bool {
+    let tw = TIPWND.get();
+    if tw.is_null() || unsafe { IsWindowVisible(tw) == 0 } {
+        return false;
+    }
+    unsafe {
+        let (mut pt, mut tr): (POINT, RECT) = (zeroed(), zeroed());
+        GetCursorPos(&mut pt);
+        GetWindowRect(tw, &mut tr);
+        pt.x >= tr.left && pt.x < tr.right && pt.y >= tr.top && pt.y < tr.bottom
+    }
+}
+
+/// The notice's bar repaints: its fade line and hover states move with time (timer 6's tick).
+pub(super) fn repaint_tip() {
+    unsafe { InvalidateRect(TIPWND.get(), null(), 1) };
+}
+
+/// The notice's picture as a bitmap: GDI+ reads the file once, GDI stretches it into the bar afterwards.
+unsafe fn thumb_of(path: &str) -> Option<HBITMAP> {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateBitmapFromFile, GdipCreateHBITMAPFromBitmap, GdipDisposeImage, GpBitmap};
+    if let Some(hb) = TIP_THUMB.with_borrow(|t| t.as_ref().filter(|(p, _)| p == path).map(|(_, hb)| *hb)) {
+        return Some(hb);
+    }
+    if let Some((_, hb)) = TIP_THUMB.with_borrow_mut(|t| t.take()) {
+        DeleteObject(hb);
+    }
+    let mut bm: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut bm) != 0 || bm.is_null() {
+        return None;
+    }
+    let mut hb: HBITMAP = null_mut();
+    let ok = GdipCreateHBITMAPFromBitmap(bm as _, &mut hb, 0xFF00_0000) == 0 && !hb.is_null();
+    GdipDisposeImage(bm as _);
+    if !ok {
+        return None;
+    }
+    TIP_THUMB.set(Some((path.to_string(), hb)));
+    Some(hb)
+}
+
+/// The notice's picture is not on screen anymore: its bitmap goes too.
+fn thumb_drop() {
+    TIP_THUMB.with_borrow_mut(|t| {
+        if let Some((_, hb)) = t.take() {
+            unsafe { DeleteObject(hb) };
+        }
+    });
+}
+
+/// A word set in the bar's icon font (Segoe Fluent Icons, or MDL2 with the same code points).
+unsafe fn notice_glyph(dc: HDC, s: &str, r: RECT, c: u32) {
+    let f = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
+    let of = SelectObject(dc, f);
+    text(dc, s, r, c, DT_CENTER);
+    SelectObject(dc, of);
+    DeleteObject(f);
+}
+
+/// The notice's picture card: the shot scaled into a rounded frame, or a camera glyph when the file is gone.
+unsafe fn draw_thumb(dc: HDC, r: RECT, path: &str) {
+    let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, rr(8), rr(8));
+    SelectClipRgn(dc, rgn);
+    let mut drew = false;
+    if let Some(hb) = thumb_of(path) {
+        let mut bm: BITMAP = zeroed();
+        if GetObjectW(hb as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) > 0 && bm.bmWidth > 0 {
+            let mdc = CreateCompatibleDC(dc);
+            let old = SelectObject(mdc, hb as _);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mdc, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+            SelectObject(mdc, old);
+            DeleteDC(mdc);
+            drew = true;
+        }
+    }
+    SelectClipRgn(dc, null_mut());
+    DeleteObject(rgn);
+    if !drew {
+        fill(dc, r, mix(pal().bg, pal().hover, 0.6), sc(8));
+        notice_glyph(dc, "\u{E722}", r, pal().dim); // the camera: the file did not read
+    }
+    let b = CreateSolidBrush(pal().line);
+    FrameRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+/// One word's width in the bar's font (already selected on `dc`).
+unsafe fn text_w(dc: HDC, s: &str) -> i32 {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+    r.right
+}
+
+/// The notice bar's geometry: one 60-px line — [‹] [picture] [›] · ● title / time · size · Click to edit ·
+/// [Copy] [Edit] [folder] [×] — measured from its texts. Callers keep the bar's font selected on `dc`.
+struct NoticeGeo {
+    w: i32,
+    h: i32,
+    thumb: RECT,
+    title: RECT,
+    count: RECT,
+    sub: RECT,
+    btns: Vec<(RECT, shot::NoticeBtn)>,
+    track: RECT,
+}
+
+unsafe fn notice_geo(dc: HDC) -> NoticeGeo {
+    let (title, sub, _, _, n) = shot::notice_data();
+    let (pad, gap) = (sc(9), sc(10));
+    let (bar_h, thumb_w, thumb_h) = (sc(60), sc(72), sc(44));
+    let (btn_h, icon_w, xbtn) = (sc(30), sc(30), sc(26));
+    let (ar_w, ar_h) = (sc(20), sc(34));
+    let copy_w = sc(14) + sc(5) + text_w(dc, &notice_label(shot::NoticeBtn::Copy)) + sc(20);
+    let edit_w = text_w(dc, &notice_label(shot::NoticeBtn::Edit)) + sc(20);
+    let actions = copy_w + sc(6) + edit_w + sc(6) + icon_w + sc(6) + xbtn;
+    let arrows_w = if n > 1 { ar_w * 2 + sc(10) } else { 0 };
+    let fixed = pad + arrows_w + thumb_w + gap + gap + actions + pad;
+    let info_w = text_w(dc, &title).max(text_w(dc, &sub)).max(sc(60)).min((sc(680) - fixed).max(sc(60)));
+    let w = fixed + info_w;
+    let h = bar_h;
+    let mut x = pad;
+    let mut btns = Vec::new();
+    if n > 1 {
+        btns.push((RECT { left: x, top: (h - ar_h) / 2, right: x + ar_w, bottom: (h + ar_h) / 2 }, shot::NoticeBtn::Prev));
+        x += ar_w + sc(5);
+    }
+    let thumb = RECT { left: x, top: (h - thumb_h) / 2, right: x + thumb_w, bottom: (h + thumb_h) / 2 };
+    x += thumb_w;
+    if n > 1 {
+        x += sc(5);
+        btns.push((RECT { left: x, top: (h - ar_h) / 2, right: x + ar_w, bottom: (h + ar_h) / 2 }, shot::NoticeBtn::Next));
+        x += ar_w;
+    }
+    x += gap;
+    let dot_x = x + sc(6);
+    let title = RECT { left: dot_x + sc(8), top: sc(10), right: x + info_w - if n > 1 { sc(34) } else { 0 }, bottom: sc(28) };
+    let count = RECT { left: title.right, top: sc(10), right: x + info_w, bottom: sc(28) };
+    let sub = RECT { left: dot_x + sc(8), top: sc(32), right: x + info_w - sc(6), bottom: sc(50) };
+    let mut rx = w - pad;
+    let close = RECT { left: rx - xbtn, top: (h - xbtn) / 2, right: rx, bottom: (h + xbtn) / 2 };
+    rx -= xbtn + sc(6);
+    let folder = RECT { left: rx - icon_w, top: (h - btn_h) / 2, right: rx, bottom: (h + btn_h) / 2 };
+    rx -= icon_w + sc(6);
+    let edit = RECT { left: rx - edit_w, top: (h - btn_h) / 2, right: rx, bottom: (h + btn_h) / 2 };
+    rx -= edit_w + sc(6);
+    let copy = RECT { left: rx - copy_w, top: (h - btn_h) / 2, right: rx, bottom: (h + btn_h) / 2 };
+    btns.push((copy, shot::NoticeBtn::Copy));
+    btns.push((edit, shot::NoticeBtn::Edit));
+    btns.push((folder, shot::NoticeBtn::Folder));
+    btns.push((close, shot::NoticeBtn::Close));
+    let track = RECT { left: 1, top: h - sc(3), right: w - 1, bottom: h };
+    NoticeGeo { w, h, thumb, title, count, sub, btns, track }
+}
+
+/// A small pill: the bar's line around a slightly hovered inner, the widget pills' own style. `k`: how far
+/// the pointer has pushed the inner toward its hover colour.
+unsafe fn notice_pill(dc: HDC, r: RECT, hot: bool) {
+    fill(dc, r, pal().line, sc(8));
+    fill(dc, RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 }, mix(pal().bg, pal().hover, if hot { 0.4 } else { 0.8 }), sc(8));
+}
+
+/// The notice's bar (the prototype's horizontal line): the shot in a rounded card, a green dot before the
+/// title, the time · size · Click to edit line under it, Copy in the accent, Edit and the folder beside it,
+/// × at the end, ‹ › when older shots wait behind, and the fade line along the bottom edge.
+unsafe fn paint_notice_bar(dc: HDC, r: RECT) {
+    let f = tip_font();
+    let of = SelectObject(dc, f);
+    let (title, sub, thumb_path, sel, n) = shot::notice_data();
+    let geo = notice_geo(dc);
+    fill(dc, r, pal().line, sc(14));
+    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(14));
+    draw_thumb(dc, geo.thumb, &thumb_path);
+    // the green dot: the save went well
+    let (cx, cy) = (geo.title.left - sc(10), (geo.title.top + geo.title.bottom) / 2);
+    fill(dc, RECT { left: cx - sc(3), top: cy - sc(3), right: cx + sc(3), bottom: cy + sc(3) }, rgb(16, 185, 148), sc(6));
+    text(dc, &title, geo.title, pal().text, DT_LEFT);
+    if n > 1 {
+        text(dc, &format!("{sel}/{n}"), geo.count, pal().dim, DT_RIGHT);
+    }
+    text(dc, &sub, geo.sub, pal().dim, DT_LEFT);
+    let hot = hot_notice_btn();
+    for (rc, b) in &geo.btns {
+        match *b {
+            shot::NoticeBtn::Prev => {
+                notice_pill(dc, *rc, hot == Some(*b));
+                notice_glyph(dc, "\u{E76B}", *rc, pal().text);
+            }
+            shot::NoticeBtn::Next => {
+                notice_pill(dc, *rc, hot == Some(*b));
+                notice_glyph(dc, "\u{E76C}", *rc, pal().text);
+            }
+            shot::NoticeBtn::Edit => {
+                notice_pill(dc, *rc, hot == Some(*b));
+                text(dc, &notice_label(*b), *rc, pal().text, DT_CENTER);
+            }
+            shot::NoticeBtn::Folder => {
+                notice_pill(dc, *rc, hot == Some(*b));
+                notice_glyph(dc, "\u{E838}", *rc, pal().text);
+            }
+            shot::NoticeBtn::Copy => {
+                fill(dc, *rc, if hot == Some(*b) { mix(pal().accent, pal().text, 0.25) } else { pal().accent }, sc(8));
+                notice_glyph(dc, "\u{E8C8}", RECT { left: rc.left + sc(3), top: rc.top, right: rc.left + sc(17), bottom: rc.bottom }, on_accent());
+                text(dc, &notice_label(*b), RECT { left: rc.left + sc(22), top: rc.top, right: rc.right - sc(10), bottom: rc.bottom }, on_accent(), DT_LEFT);
+            }
+            shot::NoticeBtn::Close => {
+                if hot == Some(*b) {
+                    fill(dc, *rc, mix(pal().bg, rgb(239, 68, 68), 0.82), sc(8));
+                    notice_glyph(dc, "\u{E8BB}", *rc, rgb(252, 129, 129));
+                } else {
+                    notice_glyph(dc, "\u{E8BB}", *rc, mix(pal().text, pal().bg, 0.35));
+                }
+            }
+        }
+    }
+    // the fade line along the bottom edge: what is left of this shot's time
+    fill(dc, geo.track, pal().hover, 0);
+    let tw = ((geo.track.right - geo.track.left) as f32 * shot::notice_remaining()) as i32;
+    if tw > 0 {
+        fill(dc, RECT { left: 1, top: geo.track.top, right: 1 + tw, bottom: geo.track.bottom }, pal().accent, 0);
+    }
+    SelectObject(dc, of);
+    DeleteObject(f);
 }
 
 pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -379,16 +610,18 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         let dc = CreateCompatibleDC(wdc);
         let old = SelectObject(dc, bmp);
         liquid::base(hwnd, bits, r.right, r.bottom, sc(9), liquid::Mat::Label, false);
-        let f = tip_font();
-        let of = SelectObject(dc, f);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, pal().text);
-        let btns = TIP_BTNS.with_borrow(|b| !b.is_empty());
-        let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: if btns { r.bottom - sc(38) } else { r.bottom - sc(5) } };
-        TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_CENTER | DT_NOPREFIX | DT_WORDBREAK));
-        SelectObject(dc, of);
-        DeleteObject(f);
-        paint_notice_buttons(dc);
+        if shot::notice_on() {
+            paint_notice_bar(dc, r);
+        } else {
+            let f = tip_font();
+            let of = SelectObject(dc, f);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, pal().text);
+            let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
+            TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_CENTER | DT_NOPREFIX | DT_WORDBREAK));
+            SelectObject(dc, of);
+            DeleteObject(f);
+        }
         liquid::present(hwnd, dc, bits, r.right, r.bottom);
         SelectObject(dc, old);
         DeleteObject(bmp);
@@ -397,6 +630,11 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         return 0;
     }
     let dc = wdc;
+    if shot::notice_on() {
+        paint_notice_bar(dc, r);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     {
         fill(dc, r, pal().line, sc(8));
         fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(8));
@@ -405,12 +643,10 @@ pub(super) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     let of = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, pal().text);
-    let btns = TIP_BTNS.with_borrow(|b| !b.is_empty());
-    let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: if btns { r.bottom - sc(38) } else { r.bottom - sc(5) } };
+    let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
     TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
     SelectObject(dc, of);
     DeleteObject(f);
-    paint_notice_buttons(dc);
     EndPaint(hwnd, &ps);
     0
 }
@@ -489,55 +725,66 @@ unsafe fn tip_suppressed() -> bool {
 }
 
 /// Shows `s` in a small rounded popup above the bar, centered on screen x `cx`. `buttons`: the screenshot
-/// notice's row (Open folder, Copy, Close) goes under the text. Returns false when suppressed or empty.
+/// notice's bar instead — the picture, its time and size, and Copy / Edit / folder / ×. Returns false when
+/// suppressed or empty.
 pub(super) unsafe fn show_tip(s: String, cx: i32, buttons: bool) -> bool {
     let tw = TIPWND.get();
-    TIP_BTNS.set(Vec::new());
-    if s.is_empty() || tw.is_null() || tip_suppressed() {
+    if tw.is_null() || tip_suppressed() {
+        return false;
+    }
+    if buttons {
+        return show_notice_bar(tw, cx);
+    }
+    if s.is_empty() {
         return false;
     }
     shot::forget_notice(); // whatever is said now takes a screenshot's notice's place
+    thumb_drop();
     let (dc, f) = (GetDC(tw), tip_font());
     let of = SelectObject(dc, f);
     let mut r = RECT { left: 0, top: 0, right: sc(280), bottom: 0 };
     DrawTextW(dc, wide(&s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
-    let (mut w, mut h) = (r.right + sc(16), r.bottom + sc(10));
-    if buttons {
-        // the notice's buttons: measured at their own text, centred as a row under the message
-        let mut btns = Vec::new();
-        let (bh, gap) = (sc(24), sc(8));
-        let mut widths = Vec::new();
-        for b in shot::NOTICE_BTNS {
-            let mut br = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            DrawTextW(dc, wide(notice_label(b).as_str()).as_ptr(), -1, &mut br, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
-            widths.push(br.right + sc(20));
-        }
-        let row_w = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0);
-        let mut bx = (w.max(row_w + sc(16)) - row_w) / 2;
-        let by = h + sc(7);
-        for (b, bw) in shot::NOTICE_BTNS.iter().zip(&widths) {
-            btns.push((RECT { left: bx, top: by, right: bx + *bw, bottom: by + bh }, *b));
-            bx += *bw + gap;
-        }
-        w = w.max(row_w + sc(16));
-        h = by + bh + sc(5);
-        TIP_BTNS.set(btns);
-    }
+    let (w, h) = (r.right + sc(16), r.bottom + sc(10));
     SelectObject(dc, of);
     DeleteObject(f);
     ReleaseDC(tw, dc);
     TIP.set(s);
+    TIP_BTNS.set(Vec::new());
+    place_tip(tw, w, h, cx, 8);
+    InvalidateRect(tw, null(), 1);
+    true
+}
+
+/// The notice's bar laid out and set in place over the bar, one horizontal line for what it shows now.
+unsafe fn show_notice_bar(tw: HWND, cx: i32) -> bool {
+    if !shot::notice_on() {
+        return false;
+    }
+    let (dc, f) = (GetDC(tw), tip_font());
+    let of = SelectObject(dc, f);
+    let geo = notice_geo(dc);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    ReleaseDC(tw, dc);
+    TIP.set(String::new());
+    TIP_BTNS.set(geo.btns);
+    place_tip(tw, geo.w, geo.h, cx, 14);
+    InvalidateRect(tw, null(), 1);
+    true
+}
+
+/// A rounded popup `w`×`h` in place above the bar, centered on screen x `cx` (`rad`: the corner's diameter).
+unsafe fn place_tip(tw: HWND, w: i32, h: i32, cx: i32, rad: i32) {
     if mac() {
         SetWindowRgn(tw, null_mut(), 1);
     } else {
-        SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(8), rr(8)), 1);
+        SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(rad), rr(rad)), 1);
     }
     mac_glass(tw);
     if vert() {
         let y = (cx - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(4)).max(sc(4));
         SetWindowPos(tw, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(tw, null(), 1);
-        return true;
+        return;
     }
     // The dock is down (over an app that fills the screen, or a film): a readout over where its symbol would be hangs
     // in mid-air. It keeps to what is on screen then: the notch, or the screen's edge.
@@ -545,13 +792,10 @@ pub(super) unsafe fn show_tip(s: String, cx: i32, buttons: bool) -> bool {
     let up = !mac_dock() || (IsWindowVisible(bar) != 0 && BAR_P.get() > 0.0);
     if let Some(y) = tip_resting_y(up, shelf::top(), GetSystemMetrics(SM_CYSCREEN), h, sc(6)) {
         SetWindowPos(tw, HWND_TOPMOST, (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(tw, null(), 1);
-        return true;
+        return;
     }
     let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4));
     SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(tw, null(), 1);
-    true
 }
 
 /// The pointer is still about where the switcher found it: a hand resting on the mouse while typing Alt+Tab nudges it a
@@ -581,6 +825,7 @@ pub(super) unsafe fn hide_tip(bar: HWND) {
     }
     KillTimer(bar, 6);
     TIP_BTNS.set(Vec::new());
+    thumb_drop();
     let tw = TIPWND.get();
     if !tw.is_null() && IsWindowVisible(tw) != 0 {
         ShowWindow(tw, SW_HIDE);

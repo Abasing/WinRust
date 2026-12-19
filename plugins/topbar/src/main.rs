@@ -889,15 +889,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 6 => {
             // the volume readout after a wheel turn, a screenshot's notice (which waits while the pointer is on it)
-            let (mut pt, mut tr): (POINT, RECT) = (zeroed(), zeroed());
-            GetCursorPos(&mut pt);
-            GetWindowRect(TIPWND.get(), &mut tr);
-            if shot::notice_on() && pt.x >= tr.left && pt.x < tr.right && pt.y >= tr.top && pt.y < tr.bottom {
-                SetTimer(hwnd, 6, 1000, None);
+            if shot::notice_on() {
+                shot::notice_tick(hwnd); // the fade line ticks, the pointer's presence holds it, the end brings the next shot up
             } else {
-                KillTimer(hwnd, 6);
-                shot::forget_notice();
-                hide_tip(hwnd);
+                let (mut pt, mut tr): (POINT, RECT) = (zeroed(), zeroed());
+                GetCursorPos(&mut pt);
+                GetWindowRect(TIPWND.get(), &mut tr);
+                if pt.x >= tr.left && pt.x < tr.right && pt.y >= tr.top && pt.y < tr.bottom {
+                    SetTimer(hwnd, 6, 1000, None);
+                } else {
+                    KillTimer(hwnd, 6);
+                    shot::forget_notice();
+                    hide_tip(hwnd);
+                }
             }
         }
         WM_TIMER if wp == 3 => fs_update(hwnd),
