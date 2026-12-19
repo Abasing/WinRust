@@ -16,6 +16,7 @@ thread_local! {
 }
 
 /// 0..1 over 260 ms after an icon first appears on the dock: a new window's icon pops in instead of snapping into place.
+/// With Windows' animation effects off it is there at its full size at once.
 unsafe fn appear(key: isize) -> f32 {
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
@@ -24,6 +25,9 @@ unsafe fn appear(key: isize) -> f32 {
         }
         *m.entry(key).or_insert(now)
     });
+    if !winrust_common::motion::enabled() {
+        return 1.0;
+    }
     let t = now.saturating_sub(t0) as f32 / 260.0;
     if t >= 1.0 {
         return 1.0;
@@ -102,7 +106,7 @@ pub(crate) unsafe fn status() -> (Status, [i32; 4]) {
     let [_, f_small, f_glyph, _] = bar_fonts();
     let pct = BAT.get().0;
     let u = side().1 * crate::SCALE.get();
-    let key = crate::FONTS.get().1 ^ key_of((pct, u.to_bits())) | 1;
+    let key = crate::FONTS.get()[0].1 ^ key_of((pct, u.to_bits())) | 1;
     let (k, st, ink) = STATUS.get();
     if k == key {
         return (st, ink);
@@ -131,12 +135,12 @@ pub(crate) unsafe fn status() -> (Status, [i32; 4]) {
 
 /// An app icon, px.
 pub(crate) fn icon_rest() -> f32 {
-    sizes().0 * crate::SCALE.get()
+    sizes().0 * crate::display_scale()
 }
 
 /// The bar's height: the icon and a little air, room for the line under a running app.
 pub(crate) fn bar_height() -> i32 {
-    (sizes().1 * crate::SCALE.get()).round() as i32
+    (sizes().1 * crate::display_scale()).round() as i32
 }
 
 /// One app's cell.
@@ -496,9 +500,15 @@ pub(crate) unsafe fn bounce(key: isize, attention: bool) {
 }
 
 /// How high the icon of `key` is in its bounce now (0 = resting). `running`: its window is up, the launch bounce ends
-/// with the hop it is in.
+/// with the hop it is in. With Windows' animation effects off the icon rests, bounce asked for or not.
 unsafe fn hop(key: isize, running: bool, attention: bool) -> f32 {
     const PERIOD: f32 = 420.0;
+    if !winrust_common::motion::enabled() {
+        BOUNCE.with_borrow_mut(|m| {
+            m.remove(&key);
+        });
+        return 0.0;
+    }
     let now = now_ms();
     if attention {
         BOUNCE.with_borrow_mut(|m| {

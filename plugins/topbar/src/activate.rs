@@ -82,6 +82,46 @@ pub(crate) unsafe fn bring(w: HWND) {
     }
 }
 
+/// Most recently active window in `wins`, using a Z-order snapshot with normal windows tiered before topmost overlays.
+unsafe fn last_active_in(wins: &[HWND], fg: Option<HWND>) -> Option<HWND> {
+    let mut v: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+    let with_topmost: Vec<(HWND, bool)> = v
+        .into_iter()
+        .filter(|w| wins.contains(w))
+        .map(|w| (w, GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0))
+        .collect();
+    alt_order::switcher_order(&with_topmost, fg).into_iter().next()
+}
+
+/// Handles left-click on a grouped taskbar button when `Opt::GroupClick` is enabled.
+/// Returns `true` if handled, or `false` to fall back to the default preview/menu behavior.
+pub(crate) unsafe fn click_group(wins: &[HWND]) -> bool {
+    let Some(mode) = grouping::GroupClickMode::from_opt(opt(Opt::GroupClick)) else {
+        return false;
+    };
+    let fg = GetForegroundWindow();
+    let fg_opt = (!fg.is_null()).then_some(fg);
+    let active_fg = fg_opt.filter(|&w| IsIconic(w) == 0);
+    let last = last_active_in(wins, fg_opt);
+    // Pinned app buttons populate `wins` in EnumWindows Z-order, which shifts after every foreground change;
+    // sort a local copy by HWND so Cycle visits every window instead of alternating between the top two.
+    let mut ordered: Vec<HWND> = wins.to_vec();
+    ordered.sort_unstable_by_key(|&w| w as usize);
+    match grouping::group_click_action(mode, &ordered, active_fg, last) {
+        None => false,
+        Some(grouping::GroupClickAction::Minimize(w)) => {
+            note_minimize(w);
+            ShowWindowAsync(w, SW_MINIMIZE);
+            true
+        }
+        Some(grouping::GroupClickAction::Focus(w)) => {
+            bring(w);
+            true
+        }
+    }
+}
+
 /// Releases a Win key with an unassigned key tap before it (so no Start opens): one SendInput call, so no real key lands in
 /// between. false = Windows took nothing or only a part.
 pub(super) unsafe fn win_release(vk: u16) -> bool {
@@ -114,30 +154,28 @@ pub(super) unsafe fn msix_app_id(lnk: &str) -> Option<String> {
 }
 
 /// Starts a Store app by its app id. false = it did not start (the caller falls back to explorer).
-/// A packaged desktop app runs with the rights of whoever activates it, so from the elevated bar it ran as admin: new Teams
-/// then shows only "We've run into an issue" (its WebView2 fails with 0x80070490). The elevated bar therefore hands the
-/// call to a copy of itself that has the desktop user's normal token (`--activate`).
+/// The activation manager starts the app with the CALLER's token. The bar runs elevated (the logon task), so a Store app
+/// opened from it (Terminal, Notepad) came up as administrator, and an elevated app cannot receive files dragged in
+/// from normal windows (UIPI). Elevated, the bar therefore has `topbar --activate <id>` do it with the desktop user's token.
+/// Never with the bar's admin token: when the helper cannot start, false lets the caller's own fallback run.
 pub(super) unsafe fn activate_app(aumid: &str) -> bool {
-    if winrust_common::proc::elevated() && std::env::current_exe().is_ok_and(|me| winrust_common::launch::executable_args(&me, &[ACTIVATE_ARG, aumid])) {
-        return true;
+    if winrust_common::proc::elevated() {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        AllowSetForegroundWindow(u32::MAX); // ASFW_ANY: the helper's app has to come to the front
+        return winrust_common::launch::executable_args(&exe, &["--activate", aumid]);
     }
-    activate_app_here(aumid)
+    activate_here(aumid)
 }
 
-/// `topbar --activate <app id>`: see `activate_app`.
-pub(super) const ACTIVATE_ARG: &str = "--activate";
-
-/// What the `--activate` copy does: start the app with the rights it has itself, never handing on again (a "basic user"
-/// token from `runas /trustlevel` still calls itself elevated). Explorer is the fallback, as it is for the bar.
-pub(super) unsafe fn activate_as_this_user(aumid: &str) {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    AllowSetForegroundWindow(u32::MAX); // ASFW_ANY: the app may come to the front
-    if !activate_app_here(aumid) {
-        let _ = Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{aumid}")).spawn();
-    }
+/// `topbar --activate <app id>`: the app id after the flag, None without one.
+pub(super) fn activate_request(args: &[String]) -> Option<&str> {
+    let i = args.iter().position(|a| a == "--activate")?;
+    args.get(i + 1).map(String::as_str).filter(|id| !id.trim().is_empty())
 }
 
-unsafe fn activate_app_here(aumid: &str) -> bool {
+/// Starts a Store app with this process's own token.
+pub(super) unsafe fn activate_here(aumid: &str) -> bool {
+
     use windows::Win32::UI::Shell::{ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager};
     CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
         .and_then(|m| m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0)))
@@ -184,5 +222,20 @@ pub(super) unsafe fn open(path: &[u16]) {
     // host and does not become a shell or raise a taskbar.
     if Command::new("explorer.exe").arg(&p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_gets_the_app_id_after_its_flag() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate", "Pkg_8wekyb3d8bbwe!App"])), Some("Pkg_8wekyb3d8bbwe!App"));
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate"])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe", "--activate", " "])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe"])), None);
+        assert_eq!(activate_request(&args(&["topbar.exe", "--preview", "menu"])), None);
     }
 }

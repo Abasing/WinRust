@@ -155,6 +155,8 @@ const GRID_COLS: usize = 6;
 const GRID_H: i32 = 82;
 
 thread_local! {
+    // real px a panel next to a bar of another monitor can take (`move_to_bar`); 0 = next to the main bar (`pop_room`)
+    pub(super) static BAR_ROOM: Cell<i32> = const { Cell::new(0) };
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
     static DEACT: Cell<(Option<Kind>, u64)> = const { Cell::new((None, 0)) }; // panel closed by losing focus, and when
@@ -675,12 +677,17 @@ pub fn close() {
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
-        GHOST.set((h, now_ms(), FIN.get()));
-        KillTimer(h, 1);
-        KillTimer(h, 2);
-        hi_res_timer(HI_RES_FLY_OPEN, false); // the opening window is now the ghost
-        hi_res_timer(HI_RES_FLY_GHOST, true);
-        SetTimer(h, 3, ANIM_TIMER_MS, None);
+        if winrust_common::motion::enabled() {
+            GHOST.set((h, now_ms(), FIN.get()));
+            KillTimer(h, 1);
+            KillTimer(h, 2);
+            hi_res_timer(HI_RES_FLY_OPEN, false); // the opening window is now the ghost
+            hi_res_timer(HI_RES_FLY_GHOST, true);
+            SetTimer(h, 3, ANIM_TIMER_MS, None);
+        } else {
+            hi_res_timer(HI_RES_FLY_OPEN, false); // the destroy below must not leave the period running
+            DestroyWindow(h); // with Windows' animation effects off there is no fade-out (#794)
+        }
     }
 }
 
@@ -699,6 +706,9 @@ unsafe fn kill_ghost() {
 }
 
 fn opening_opacity(now: u64) -> f32 {
+    if !winrust_common::motion::enabled() {
+        return 1.0; // there at once with Windows' animation effects off
+    }
     let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
     1.0 - (1.0 - t).powi(3)
 }
@@ -716,6 +726,20 @@ unsafe fn anim_step(hw: HWND) {
                 SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 hi_res_timer(HI_RES_FLY_OPEN, false);
             }
+            KillTimer(hw, 3);
+        }
+        return;
+    }
+    if !winrust_common::motion::enabled() {
+        // Windows' animation effects off: no fade or rise, a flyout is at its place opaque at once
+        if hw == g {
+            kill_ghost();
+        } else if hw == FH.get() {
+            let (x, y) = FIN.get();
+            SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+            SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            KillTimer(hw, 3);
+        } else {
             KillTimer(hw, 3);
         }
         return;
@@ -762,7 +786,7 @@ pub(crate) fn move_over_pill(x: i32) {
     let x = x.min(unsafe { GetSystemMetrics(SM_CXSCREEN) } - sc(size(Kind::Start).0) - sc(8)).max(sc(8));
     let y = FIN.get().1;
     FIN.set((x, y));
-    let rise = if crate::mac() { 0 } else { sc(14) };
+    let rise = if crate::mac() || !winrust_common::motion::enabled() { 0 } else { sc(14) };
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
@@ -785,34 +809,68 @@ unsafe fn repaint_bar() {
     InvalidateRect(crate::BAR.load(Relaxed) as HWND, null(), 0);
 }
 
-/// Moves the just opened panel next to another monitor's bar (`bar`, screen coordinates).
-pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
-    if !is_open(k) {
-        return;
+/// Moves the just opened panel next to `bar`, a per-monitor aware bar of another monitor. It is drawn at that monitor's own
+/// scale: it used to keep the primary monitor's and Windows stretched it there, soft on a monitor at 175 %.
+pub(crate) fn move_to_bar(k: Kind, bar: HWND, top: bool) {
+    if is_open(k) {
+        unsafe { at_bar(bar, |b| place_at_bar(k, b, top)) };
     }
+}
+
+/// Runs `f` with the rectangle of `bar` in real pixels (what the panel's window uses) and at its monitor's scale.
+unsafe fn at_bar(bar: HWND, f: impl FnOnce(RECT)) {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext};
+    let ctx = SetThreadDpiAwarenessContext(-4isize as _); // PER_MONITOR_AWARE_V2
+    let mut b: RECT = zeroed();
+    GetWindowRect(bar, &mut b);
+    let dpi = GetDpiForWindow(bar);
+    let scale = SCALE.replace(if dpi == 0 { SCALE.get() } else { dpi as f32 / 96.0 });
+    f(b);
+    SCALE.set(scale);
+    SetThreadDpiAwarenessContext(ctx);
+}
+
+unsafe fn place_at_bar(k: Kind, bar: RECT, top: bool) {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let known = GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) != 0;
+    // Start's height comes from the room on this monitor, not on the main one (a taller monitor showed fewer rows)
+    BAR_ROOM.set(if !known { 0 } else if top { mi.rcMonitor.bottom - bar.bottom - sc(16) } else { bar.top - mi.rcMonitor.top - sc(16) }.max(1));
     let (w, h) = (sc(size(k).0), sc(size(k).1));
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
     // a shorter monitor than the main one: keep the top (Start's search field) on it, the bar may cover the bottom (#474)
-    let mut mi: MONITORINFO = unsafe { zeroed() };
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    let y = if unsafe { GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 { y.max(mi.rcMonitor.top + sc(8)) } else { y };
+    let y = if known { y.max(mi.rcMonitor.top + sc(8)) } else { y };
     FIN.set((x, y));
     FIN_TOP.set(top);
-    let rise = if crate::mac() { 0 } else { sc(14) };
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    settle(x, y, w, h);
 }
 
-/// Moves the just opened menu next to another monitor's bar (`bar`, screen coordinates) and centres it on screen x `cx`:
-/// a right click on that bar opens its menu over the click, the way a right click on the primary bar does.
-pub(crate) fn move_menu(cx: i32, bar: RECT, top: bool) {
-    if !is_open(Kind::Menu) {
-        return;
+/// The open panel's window at its place (x, y) on another monitor, in that monitor's size.
+unsafe fn settle(x: i32, y: i32, w: i32, h: i32) {
+    let hw = FH.get();
+    let glass = crate::mac(); // no slide-in, and the glass has its own corners
+    let rise = if glass || !winrust_common::motion::enabled() { 0 } else { ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32 }; // where the slide-in is now (none with the animation effects off, #794)
+    SetWindowPos(hw, null_mut(), x, y + rise, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if !glass {
+        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
     }
+    InvalidateRect(hw, null(), 0);
+}
+
+/// Moves the just opened menu next to another monitor's bar and centres it on screen x `cx` (in that monitor's real
+/// pixels): a right click on that bar opens its menu over the click, the way a right click on the primary bar does.
+pub(crate) fn move_menu(cx: i32, bar: HWND, top: bool) {
+    if is_open(Kind::Menu) {
+        unsafe { at_bar(bar, |b| place_menu(cx, b, top)) };
+    }
+}
+
+unsafe fn place_menu(cx: i32, bar: RECT, top: bool) {
     let (w, h) = (sc(size(Kind::Menu).0), sc(size(Kind::Menu).1));
-    let mut mi: MONITORINFO = unsafe { zeroed() };
+    let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    let (lo, hi, mtop) = if unsafe { GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
+    let (lo, hi, mtop) = if GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
         (mi.rcMonitor.left, mi.rcMonitor.right, mi.rcMonitor.top)
     } else {
         (bar.left, bar.right, bar.top)
@@ -821,8 +879,7 @@ pub(crate) fn move_menu(cx: i32, bar: RECT, top: bool) {
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h }.max(mtop + sc(8));
     FIN.set((x, y));
     FIN_TOP.set(top);
-    let rise = if crate::mac() { 0 } else { sc(14) };
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    settle(x, y, w, h);
 }
 
 /// Preserve the monitor and the edge the flyout was attached to, including during its slide-in.
@@ -834,7 +891,7 @@ unsafe fn resize_state_panel(hw: HWND, k: Kind) {
     let y = if FIN_TOP.get() { y } else { y + r.bottom - h };
     FIN.set((x, y));
     // the glass does not rise as it fades in, and cuts its own corners (liquid.rs)
-    let offset = if crate::mac() { 0 } else { ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32 };
+    let offset = if crate::mac() || !winrust_common::motion::enabled() { 0 } else { ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32 };
     SetWindowPos(hw, null_mut(), x, y + offset, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     if !crate::mac() {
         SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
@@ -931,6 +988,7 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             }
             _ => {}
         }
+        BAR_ROOM.set(0); // opens next to the main bar; `move_to_bar` moves it to another one
         crate::liquid::note("open: state read");
         let (w, h) = size(k);
         let (w, h) = (sc(w), sc(h));
@@ -949,7 +1007,13 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         // the macOS style: glass, so not layered (DWM blurs only behind plain windows), and no fade: it is there at once
         let glass = crate::mac();
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if glass { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if glass { fy } else { fy + sc(14) }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        // per-monitor aware (the thread's mode when it is made decides): on a monitor with another scale than the primary one
+        // it is drawn at that scale (`move_to_bar`), not stretched; on the primary one a pixel is the same either way
+        let dpi_ctx = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _);
+        // with Windows' animation effects off the flyout is there opaque at its place at once (#794)
+        let animate = !glass && winrust_common::motion::enabled();
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if glass { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if animate { fy + sc(14) } else { fy }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(dpi_ctx);
         if hw.is_null() { return; }
         if quiet {
             // nothing of it is on screen: the pointer and its wheel go to what is under it
@@ -958,7 +1022,7 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if glass {
             crate::mac_glass(hw); // also tells Windows not to round the window: the glass has its own corners
         } else {
-            SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+            SetLayeredWindowAttributes(hw, 0, if animate { 0 } else { 255 }, LWA_ALPHA); // starts invisible, anim_step fades it in
         }
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
@@ -1010,8 +1074,10 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
-        hi_res_timer(HI_RES_FLY_OPEN, true);
-        SetTimer(hw, 3, ANIM_TIMER_MS, None);
+        if animate || glass {
+            hi_res_timer(HI_RES_FLY_OPEN, animate); // no period for a flyout that is only fading a glass pane
+            SetTimer(hw, 3, ANIM_TIMER_MS, None);
+        }
     }
 }
 
@@ -1555,8 +1621,8 @@ unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
             let Some(app) = names.get(n) else { break };
             n += 1;
             crate::mac::wash(dc, *rc, if hot(*a) { 0.09 } else { 0.0 }, sc(14));
-            let ic = ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| { let t = lnk_target(&app.1); lnk_icon(&app.1, &t) }));
             let sz = sc(44);
+            let ic = ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| lnk_icon_at(&app.1, sz.max(sc(48)).max(icon_px()))));
             let ix = (rc.left + rc.right - sz) / 2;
             if !ic.is_null() {
                 crate::mac::draw_icon(dc, ic, ix as f32, (rc.top + sc(10)) as f32, sz as f32, 0.0);
@@ -1612,6 +1678,9 @@ unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
         let rc = RECT { top: rc.top + sc(2), bottom: rc.bottom - sc(2), ..*rc };
         let chosen = i == sel && !lead;
         let pulse = JUST.with_borrow(|j| {
+            if !winrust_common::motion::enabled() {
+                return 0.0; // no pulse with animation effects off
+            }
             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
             if age < 1.0 && !j.0.is_empty() && app.path == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
         });
@@ -1822,7 +1891,16 @@ fn glass_radius(k: Kind) -> i32 {
 
 // ---------- window proc ----------
 
+/// The panel's messages run at the scale of the monitor it is on (it is per-monitor aware, see `open`).
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hw);
+    let scale = SCALE.replace(if dpi == 0 { SCALE.get() } else { dpi as f32 / 96.0 });
+    let r = proc_at(hw, msg, wp, lp);
+    SCALE.set(scale);
+    r
+}
+
+unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
         return 0;

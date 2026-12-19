@@ -82,6 +82,7 @@ mod clock;
 mod appmenu;
 mod launch;
 mod snap;
+mod winkeys; // Win+arrow keys without Explorer: the snap table and its geometry, pure (host-tested)
 use geometry::*;
 pub(crate) use options::*;
 use popups::*;
@@ -218,6 +219,8 @@ const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
+const WIN_ARROW: u32 = WM_APP + 24; // posted by the keyboard hook: Win+arrow with no explorer (wp 0 left, 1 right, 2 up, 3 down; lp 1 = Shift)
+const WIN_MIN: u32 = WM_APP + 25; // posted by the keyboard hook with no explorer: wp 0 Win+M, 1 Win+Shift+M, 2 Win+Home
 const WIN_EMOJI: u32 = WM_APP + 23; // not 22: that is START_CHANGED // posted by the keyboard hook: Win+. / Win+; with no explorer (#581)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
@@ -267,8 +270,8 @@ static USAGE: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None); // launche
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock }
-pub(crate) const OPTS: [(Opt, &str); 42] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock, GroupClick }
+pub(crate) const OPTS: [(Opt, &str); 43] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -311,6 +314,7 @@ pub(crate) const OPTS: [(Opt, &str); 42] = [
     (Opt::ShotUpload, "topbar-shot-upload.txt"),
     (Opt::ShotKey, "topbar-shot-key.txt"),
     (Opt::NoIconContrast, "topbar-no-icon-contrast.txt"), // 1: draw icons with their own colours, no contrast correction (#533)
+    (Opt::GroupClick, "topbar-group-click.txt"), // grouped button left-click: 0 previews (the click toggle), 1 last active (minimize), 2 last active (cycle)
 ];
 
 thread_local! {
@@ -339,6 +343,8 @@ thread_local! {
     static OVERLAYS: RefCell<Vec<(HWND, HICON)>> = const { RefCell::new(Vec::new()) };
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
 }
+
+static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0f32 shared across worker threads
 
 // ---------- taskbar / appbar ----------
 
@@ -490,7 +496,7 @@ const SET_OVERLAY: u32 = WM_USER + 79;
 
 
 thread_local! {
-    static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static FONTS: Cell<[([HFONT; 4], u64); 2]> = const { Cell::new([([null_mut(); 4], 0); 2]) }; // the last two sets: the primary scale and that of a monitor with its own DPI
 }
 
 // ---------- input ----------
@@ -649,14 +655,17 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     }
                 }
                 (Some(&w), false) => close_window(w), // right / middle click
-                // several windows of one app: the click toggles the hover list (the same previews hovering shows);
-                // the app menu stays on the right click
+                // several windows of one app: the GroupClick mode takes the click when one is picked (minimize or
+                // cycle the app's windows); otherwise the click toggles the hover list (the same previews hovering
+                // shows), and the app menu stays on the right click
                 (Some(_), true) if wins.len() > 1 => {
-                    let bar = BAR.load(Relaxed) as HWND;
-                    if thumbs::preview_up(h) {
-                        thumbs::hide_preview();
-                    } else if !thumbs::show_preview_toggled(h, tip_cx(&bar_layout(bar), h)) {
-                        app_menu(bar, h); // no preview window yet: the menu still shows the list (#358)
+                    if !click_group(&wins) {
+                        let bar = BAR.load(Relaxed) as HWND;
+                        if thumbs::preview_up(h) {
+                            thumbs::hide_preview();
+                        } else if !thumbs::show_preview_toggled(h, tip_cx(&bar_layout(bar), h)) {
+                            app_menu(bar, h); // no preview window yet: the menu still shows the list (#358)
+                        }
                     }
                 }
                 (Some(&w), true) => {
@@ -940,6 +949,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_START => fly::toggle(fly::Kind::Start),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
+        WIN_ARROW => win_arrow(wp, lp == 1),
+        WIN_MIN => min_windows(wp),
         WIN_X => start_menu(tip_cx(&bar_layout(hwnd), 0)),
         WIN_V => {
             let (x, w) = bar_x_w();
@@ -1179,6 +1190,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
+        // `topbar --activate <app id>`: the short-lived helper of an elevated bar (see activate_app); no bar, no hooks
+        let argv: Vec<String> = std::env::args().collect();
+        if let Some(id) = activate_request(&argv) {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            std::process::exit(if activate_here(id) { 0 } else { 1 }); // the exit code tells whether the app started
+        }
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
@@ -1192,15 +1209,12 @@ fn main() {
             return;
         }
 
-        // `topbar --activate <app id>`: the elevated bar starts Store apps through a copy with the user's normal rights
-        if let Some(id) = std::env::args().skip_while(|a| a != activate::ACTIVATE_ARG).nth(1) {
-            activate::activate_as_this_user(&id);
-            return;
-        }
         if std::env::args().any(|a| a == "--shot") {
             dpi_aware();
             let dc = GetDC(null_mut());
-            SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+            let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+            SCALE.set(s);
+            SCALE_BITS.store(s.to_bits(), Relaxed);
             ReleaseDC(null_mut(), dc);
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
@@ -1218,6 +1232,11 @@ fn main() {
         }
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
             dpi_aware();
+            let dc = GetDC(null_mut());
+            let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+            SCALE.set(s);
+            SCALE_BITS.store(s.to_bits(), Relaxed);
+            ReleaseDC(null_mut(), dc);
             let catalog = (p == "start").then(|| thread::Builder::new().spawn(fly::load_apps));
             winrust_common::style::load_private_fonts();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
@@ -1284,7 +1303,9 @@ fn main() {
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         dpi_aware();
         let dc = GetDC(null_mut());
-        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+        let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+        SCALE.set(s);
+        SCALE_BITS.store(s.to_bits(), Relaxed);
         ReleaseDC(null_mut(), dc);
         thread::spawn(fly::load_apps); // overlap the shortcut scan with reading tray preferences and pins
         // our own list once the user moved an icon; before that, what Windows 11 shows on its taskbar
@@ -1495,7 +1516,7 @@ mod tests {
         use super::*;
         use windows_sys::Win32::{
             System::{StationsAndDesktops::*, Threading::{GetCurrentProcessId, GetCurrentThreadId}},
-            UI::Accessibility::{SetWinEventHook, UnhookWinEvent},
+            UI::{Accessibility::{SetWinEventHook, UnhookWinEvent}, Input::Ime::ImmDisableIME},
         };
 
         unsafe extern "system" fn app_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1509,6 +1530,7 @@ mod tests {
             let desk = CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
             assert!(!desk.is_null());
             assert_ne!(SetThreadDesktop(desk), 0);
+            ImmDisableIME(GetCurrentThreadId()); // avoid msctfmonitor!UninitLocalMsCtfMonitor deadlock on teardown
             let hi = GetModuleHandleW(null());
             let (switcher_class, app_class) = (wide("WinRustTestSwitcher"), wide("WinRustTestCloseApp"));
             let classes: [(&[u16], WNDPROC); 2] = [(&switcher_class, Some(sw_proc)), (&app_class, Some(app_proc))];
@@ -2085,5 +2107,14 @@ mod announce_tests {
         assert!(!announce_due(7, 1)); // not on every tick
         assert!(!announce_due(62, 3)); // after the first minute only an empty tray is worth waking every window
         assert!(announce_due(62, 0));
+    }
+
+    #[test]
+    fn a_minimized_full_screen_window_is_left_once_another_window_holds_the_front() {
+        use super::left_for_real;
+        assert!(left_for_real(true, true, 200));
+        assert!(!left_for_real(true, true, 100)); // the front changed just now: give it a moment
+        assert!(!left_for_real(false, true, 5000)); // still shown: a mode switch, wait it out
+        assert!(!left_for_real(true, false, 5000)); // no other program's window in front (none, or its own)
     }
 }

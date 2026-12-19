@@ -229,7 +229,8 @@ pub fn context_menu(x: i32) {
                 i18n::style::set_bar_opacity(steps[next]);
                 crate::settings::relook(false);
             }
-            Some(B::Oxid) => _ = glass.as_ref().map(|exe| Command::new(exe).spawn()),
+            // through the launcher, not a raw spawn: the bar runs elevated and Oxid must not inherit that (#800)
+            Some(B::Oxid) => _ = glass.as_ref().map(|exe| winrust_common::launch::executable_args(exe, &[])),
             Some(B::Purge) => crate::open_purge(),
             Some(B::CloseBar) => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }

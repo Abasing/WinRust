@@ -31,6 +31,7 @@ struct State {
     hwnd: HWND,
     dc: HDC,
     bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
     bits: *mut u32, // the picture's pixels
     w: i32,
     h: i32,
@@ -47,7 +48,7 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = const { RefCell::new(State {
-        hwnd: null_mut(), dc: null_mut(), bmp: null_mut(), bits: null_mut(), w: 0, h: 0, sig: 0, v: 0.0, at: 0, look: 0, drawn: (0, 0), shown: false, font: (null_mut(), 0), fade: None,
+        hwnd: null_mut(), dc: null_mut(), bmp: null_mut(), old_bmp: null_mut(), bits: null_mut(), w: 0, h: 0, sig: 0, v: 0.0, at: 0, look: 0, drawn: (0, 0), shown: false, font: (null_mut(), 0), fade: None,
     }) };
 }
 
@@ -137,7 +138,13 @@ pub(crate) unsafe fn update() {
     let (v, hwnd) = ST.with_borrow_mut(|s| {
         let dt = if s.v <= 0.0 { 15.0 } else { t.saturating_sub(s.at).min(50) as f32 };
         s.at = t;
-        s.v = out(s.v, p, dt, active);
+        s.v = if winrust_common::motion::enabled() {
+            out(s.v, p, dt, active)
+        } else if active && p <= 0.0 {
+            1.0
+        } else {
+            0.0 // with Windows' animation effects off the notch is there at once
+        };
         (s.v, s.hwnd)
     });
     if v <= 0.0 {
@@ -201,7 +208,7 @@ pub(crate) unsafe fn update() {
             (s.sig, s.look, s.fade) = (sig, t, None);
             if !old.is_empty() && old.len() == (s.w * s.h) as usize && !s.bits.is_null() {
                 let px = std::slice::from_raw_parts_mut(s.bits, old.len());
-                if px[..] != old[..] {
+                if px[..] != old[..] && winrust_common::motion::enabled() {
                     let to = px.to_vec();
                     px.copy_from_slice(&old);
                     s.fade = Some((old, to, t));
@@ -238,6 +245,11 @@ pub(crate) unsafe fn update() {
 /// A step of the notch's way to its new glass: the two pictures mixed and shown where the notch is.
 unsafe fn fade_step() {
     ST.with_borrow_mut(|s| {
+        if !winrust_common::motion::enabled() {
+            s.fade = None;
+            KillTimer(s.hwnd, 2);
+            return;
+        }
         let n = (s.w * s.h) as usize;
         let k = match &s.fade {
             Some((from, to, t0)) if !s.bits.is_null() && from.len() == n => {
@@ -289,6 +301,12 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     });
     let screen = GetDC(null_mut());
     let dc = CreateCompatibleDC(screen);
+    if dc.is_null() {
+        if !screen.is_null() {
+            ReleaseDC(null_mut(), screen);
+        }
+        return;
+    }
     let widths: Vec<i32> = words.iter().map(|(w, _)| text_size(dc, font, w).0).collect();
     let tw = widths.iter().sum::<i32>() + (words.len() as i32 - 1).max(0) * sc(WORD_GAP);
     let n = apps.len() as i32;
@@ -299,8 +317,13 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     let hi = vis + rad; // the lower corners lie under the screen's edge
     let (bmp, bits) = mac::dib(screen, wi, hi);
     if bmp.is_null() || bits.is_null() {
-        ReleaseDC(null_mut(), screen);
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
         DeleteDC(dc);
+        if !screen.is_null() {
+            ReleaseDC(null_mut(), screen);
+        }
         return;
     }
     let old = SelectObject(dc, bmp);
@@ -329,11 +352,12 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
             liquid::fill(dc, x as f32, (sc(TOP) + sc(1)) as f32, sc(1).max(1) as f32, (sc(ICON) - sc(2)) as f32, 0.0, ink, 0.28);
             x += sc(1).max(1) + sc(GAP);
         }
-        SelectObject(dc, font);
+        let old_font = SelectObject(dc, font);
         for ((word, colour), wd) in words.iter().zip(&widths) {
             text(dc, word, RECT { left: x, top: sc(TOP), right: wi, bottom: sc(TOP) + sc(ICON) }, *colour, DT_LEFT);
             x += wd + sc(WORD_GAP);
         }
+        SelectObject(dc, old_font);
     }
     liquid::finish(hwnd, bits, wi, hi);
     let inner = std::slice::from_raw_parts(bits, (wi * hi) as usize);
@@ -344,6 +368,9 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     let (obmp, obits) = mac::dib(screen, w, vis);
     ReleaseDC(null_mut(), screen);
     if obmp.is_null() || obits.is_null() {
+        if !obmp.is_null() {
+            DeleteObject(obmp);
+        }
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);
@@ -367,13 +394,16 @@ unsafe fn render(hwnd: HWND, apps: &[(HICON, bool)], words: &[(String, u32)], ac
     }
     SelectObject(dc, old);
     DeleteObject(bmp);
-    SelectObject(dc, obmp);
+    let old_bmp = SelectObject(dc, obmp);
     ST.with_borrow_mut(|s| {
         if !s.dc.is_null() {
+            if !s.old_bmp.is_null() {
+                SelectObject(s.dc, s.old_bmp);
+            }
             DeleteDC(s.dc);
             DeleteObject(s.bmp);
         }
-        (s.dc, s.bmp, s.bits, s.w, s.h) = (dc, obmp, obits, w, vis);
+        (s.dc, s.bmp, s.old_bmp, s.bits, s.w, s.h) = (dc, obmp, old_bmp, obits, w, vis);
     });
 }
 
