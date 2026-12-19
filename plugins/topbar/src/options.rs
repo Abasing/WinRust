@@ -42,6 +42,8 @@ pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] 
             raw[Opt::IslandSlim as usize],
             raw[Opt::IslandKeepOpen as usize],
         );
+        // a stray value in the app-icon size file (a toggle wrote it while the tables sat one slot off) reads as Auto again
+        vals[Opt::AppIconPx as usize] = app_icon::sanitized(vals[Opt::AppIconPx as usize]);
         vals.map(Into::into)
     })
 }
@@ -215,5 +217,14 @@ mod tests {
         assert_eq!(resolve_island_rest(None, Some(0), Some(1)), ISLAND_REST_PILL);
         assert_eq!(resolve_island_rest(None, Some(0), None), ISLAND_REST_LINE);
         assert_eq!(resolve_island_rest(None, None, None), ISLAND_REST_LINE);
+    }
+
+    #[test]
+    fn every_option_pairs_with_the_file_at_its_own_index() {
+        // an entry at a foreign index makes opt() read another option's file: the floating-dock entry sat mid-table
+        // while its variant sat at the end, so the app-icon size read a toggle's file and the icons drew tiny
+        for (i, (o, _)) in OPTS.iter().enumerate() {
+            assert_eq!(*o as usize, i, "an option's entry sits at a foreign index: opt() reads and writes another option's file");
+        }
     }
 }
