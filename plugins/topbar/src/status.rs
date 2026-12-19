@@ -127,7 +127,7 @@ unsafe fn probe_once() -> bool {
         let mut nb: u32 = 1;
         ioctlsocket(s, FIONBIO, &mut nb);
         let mut sin: SOCKADDR_IN = zeroed();
-        sin.sin_family = AF_INET as u16;
+        sin.sin_family = AF_INET; // ADDRESS_FAMILY: already u16
         sin.sin_port = 443u16.to_be();
         sin.sin_addr.S_un.S_addr = ip;
         let r = connect(s, &sin as *const SOCKADDR_IN as *const SOCKADDR, size_of::<SOCKADDR_IN>() as i32);

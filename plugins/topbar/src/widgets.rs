@@ -254,9 +254,8 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
         SelectObject(dc, f_small);
         if s.contains('\n') {
             // the compact pill: one line per reading, each centred in its own half, never overlapping
-            let lines: Vec<&str> = s.lines().collect();
-            let slot = (pb - pt) / lines.len() as i32;
-            for (k, l) in lines.iter().enumerate() {
+            let slot = (pb - pt) / s.lines().count() as i32;
+            for (k, l) in s.lines().enumerate() {
                 let lt = pt + k as i32 * slot;
                 text(dc, l, RECT { left: x, top: lt, right: x + w, bottom: lt + slot }, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
