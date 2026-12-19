@@ -42,8 +42,7 @@ unsafe fn copy_screen(x: i32, y: i32, w: i32, h: i32) -> Option<HBITMAP> {
     }
     let scr = GetDC(null_mut());
     if scr.is_null() {
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
-        return None;
+        return None; // the caller owns the DPI context (screenshot / window_shot restore it)
     }
     let mem = CreateCompatibleDC(scr);
     let bmp = CreateCompatibleBitmap(scr, w, h);
@@ -55,7 +54,6 @@ unsafe fn copy_screen(x: i32, y: i32, w: i32, h: i32) -> Option<HBITMAP> {
             DeleteDC(mem);
         }
         ReleaseDC(null_mut(), scr);
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
         return None;
     }
     let old = SelectObject(mem, bmp);
