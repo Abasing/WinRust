@@ -113,7 +113,7 @@ impl BarDropT {
                 let (target, args) = pin
                     .and_then(|i| PINS.with_borrow(|p| p.get(i).map(|p| (p.target.clone(), p.args.clone()))))
                     .filter(|(t, _)| !t.is_empty() && std::path::Path::new(t).is_file())
-                    .map_or_else(|| wins.first().map(|&w| (exe_of(w), String::new())).unwrap_or_default(), |x| x);
+                    .unwrap_or_else(|| wins.first().map(|&w| (exe_of(w), String::new())).unwrap_or_default());
                 if target.is_empty() {
                     return;
                 }

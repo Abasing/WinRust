@@ -602,7 +602,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }).hint(hint));
             }
             v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
-                crate::barmenu::save(&crate::barmenu::CATALOG.to_vec());
+                crate::barmenu::save(crate::barmenu::CATALOG.as_ref());
             }));
             v
         }
