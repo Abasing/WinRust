@@ -50,7 +50,7 @@ unsafe fn hdrop_paths(o: Option<&IDataObject>) -> Vec<String> {
 /// The bar element under the pointer during a drag: the same hit test a click uses, in the bar's client pixels.
 unsafe fn hit_at(bar: HWND, pt: &POINTL) -> i32 {
     let mut p = POINT { x: pt.x, y: pt.y };
-    ScreenToClient(bar, &mut p);
+    let _ = ScreenToClient(bar, &mut p); // BOOL: 0 when the window is gone; the next drag asks again
     hit(bar.0, p.x, p.y)
 }
 
