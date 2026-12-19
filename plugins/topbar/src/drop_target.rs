@@ -15,7 +15,7 @@ use windows::{
         Graphics::Gdi::ScreenToClient,
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
-            Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop},
+            Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop},
             SystemServices::MODIFIERKEYS_FLAGS,
         },
         UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper},
@@ -27,6 +27,30 @@ thread_local! {
     static DRAG_HAS_FILES: Cell<bool> = const { Cell::new(false) }; // what the drag offers, asked once on the way in
     static DRAG_HIT: Cell<i32> = const { Cell::new(NONE) }; // the element the drag is over: this target's DragOver keeps it fresh
     static CANCEL_FRESH: Cell<bool> = const { Cell::new(true) }; // false once the cancel was sent, until the button comes back up
+    // Top-level foreground windows, oldest first. The button order can differ, particularly after minimizing,
+    // and a drag onto a group whose first window is already in front must bring another one of the group.
+    static RECENT: RefCell<Vec<windows_sys::Win32::Foundation::HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The bar notes each window as it takes the foreground (and forgets it when it goes away), so a drag's bring
+/// can pick the window the user had in hand last — the choice the 1 s poll made, kept for the drop target.
+pub(crate) fn note_window(w: windows_sys::Win32::Foundation::HWND, active: bool) {
+    RECENT.with_borrow_mut(|v| {
+        v.retain(|&x| x != w);
+        if active {
+            v.push(w);
+            if v.len() > 64 {
+                v.remove(0);
+            }
+        }
+    });
+}
+
+/// What a drag at rest on a group brings forward: the last window of the group the user had in front, else the
+/// button's order — never the window that is already in front, which would bring nothing up.
+fn recent_pick<T: Copy + PartialEq>(wins: &[T], front: T, recent: &[T]) -> Option<T> {
+    recent.iter().rev().copied().find(|&w| w != front && wins.contains(&w))
+        .or_else(|| wins.iter().copied().find(|&w| w != front))
 }
 
 /// How long a drag rests on one app button before its app comes forward: one drag tick, just enough to keep the hit
@@ -226,14 +250,24 @@ thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Puts the drop target on the bar. Without OLE initialized nothing breaks: the WM_DROPFILES path stays.
+/// Puts the drop target on the bar. OLE drag-and-drop needs the thread's COM to carry the OLE layer:
+/// `RegisterDragDrop` answers E_OUTOFMEMORY when only `CoInitializeEx` ran (the bar's own start), so
+/// `OleInitialize` is called here first — S_FALSE (COM was already an STA) is fine, and a failure leaves
+/// the WM_DROPFILES path, which is kept alive below either way.
 pub(crate) unsafe fn install(bar: *mut std::ffi::c_void) {
+    let _ = OleInitialize(None);
     let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
     let t: IDropTarget = BarDropT { bar: bar as isize, helper }.into();
-    if RegisterDragDrop(HWND(bar), &t).is_err() {
-        return; // a target is already registered (a debug run?): the WM_DROPFILES path keeps working
+    if RegisterDragDrop(HWND(bar), &t).is_ok() {
+        INSTALLED.set(true);
     }
-    INSTALLED.set(true);
+    // The fallback stays on no matter how the registration went: drops that carry no OLE (an elevated bar
+    // refuses OLE drags from normal-rights apps) still arrive as WM_DROPFILES, and an elevated bar hears
+    // them at all only once the messages are allowed through the integrity filter — as dnd::register did.
+    windows_sys::Win32::UI::Shell::DragAcceptFiles(bar, 1);
+    for msg in [windows_sys::Win32::UI::WindowsAndMessaging::WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */] {
+        windows_sys::Win32::UI::WindowsAndMessaging::ChangeWindowMessageFilterEx(bar as _, msg, windows_sys::Win32::UI::WindowsAndMessaging::MSGFLT_ALLOW, null_mut());
+    }
 }
 
 pub(crate) unsafe fn uninstall(bar: *mut std::ffi::c_void) {
@@ -250,8 +284,11 @@ pub(crate) unsafe fn bring_rest(bar: *mut std::ffi::c_void) {
     if h < 1 {
         return;
     }
-    let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| b.wins.first().copied()));
-    if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) {
+    // The foreground window may be the source of a drag onto its own group. Skip it once, never cycle while
+    // the drag stays put: the last window of the group the user had in front comes up, else the button order.
+    let front = GetForegroundWindow();
+    let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| RECENT.with_borrow(|v| recent_pick(&b.wins, front, v))));
+    if let Some(w) = w.filter(|&w| IsWindow(w) != 0 && GetForegroundWindow() != w) {
         bring_fast(w); // no restore confirmation on this thread: the tick that runs this must not stall
     }
 }
