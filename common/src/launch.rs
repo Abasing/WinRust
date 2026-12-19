@@ -244,4 +244,13 @@ mod tests {
         assert_eq!(cpl_target(r"C:\Windows\System32\appwiz.cpl"), r"C:\Windows\System32\appwiz.cpl");
         assert_eq!(cpl_target(r"D:\tools\test.cpl"), r"D:\tools\test.cpl");
     }
+
+    #[test]
+    #[ignore = "starts the program in WINRUST_LIVE_START (exe|argument|argument) with the desktop user's token; run from an elevated shell with --ignored"]
+    fn live_starts_a_program_with_the_users_token() {
+        let cmd = std::env::var("WINRUST_LIVE_START").expect("WINRUST_LIVE_START=exe|argument|argument");
+        let mut parts = cmd.split('|');
+        let exe = parts.next().unwrap();
+        assert!(super::executable_args(std::path::Path::new(exe), &parts.collect::<Vec<_>>()));
+    }
 }

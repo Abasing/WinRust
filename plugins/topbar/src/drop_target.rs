@@ -25,6 +25,24 @@ use windows::{
 
 thread_local! {
     static DRAG_HAS_FILES: Cell<bool> = const { Cell::new(false) }; // what the drag offers, asked once on the way in
+    static DRAG_HIT: Cell<i32> = const { Cell::new(NONE) }; // the element the drag is over: this target's DragOver keeps it fresh
+}
+
+/// How long a drag rests on one app button before its app comes forward. A rest, not the first touch: sweeping
+/// across the bar with a file in hand must not yank every window it passes over to the front.
+const BRING_REST_MS: u32 = 300;
+
+/// The drag resting on an app button brings that app forward (#265). Armed here, off the drop target's own
+/// DragOver, which answers at once: the 1 s poll behind drag_hover() answered 1-2 s late, which read as the bar
+/// taking forever to open the app while a file was in the air. Timer 45 fires `bring_rest` on the bar.
+unsafe fn rest_bring(bar: HWND, h: i32) {
+    if DRAG_HIT.replace(h) != h {
+        if h >= 1 {
+            SetTimer(bar.0, 45, BRING_REST_MS, None); // SetTimer resets a pending rest: the count starts at the newest button
+        } else {
+            KillTimer(bar.0, 45); // empty space, Start, the tray: no window of theirs to bring up
+        }
+    }
 }
 
 /// The paths a drag offers, when it offers files at all (a text drag, a shell item without a path: none).
@@ -82,6 +100,7 @@ impl BarDropT {
         let bar = HWND(self.bar as *mut _);
         let h = hit_at(bar, pt);
         light(bar, h);
+        rest_bring(bar, h);
         unsafe { *e = effect_of(has, h) };
     }
 
@@ -129,6 +148,8 @@ impl BarDropT {
 
 impl IDropTarget_Impl for BarDropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
+        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // a new drag: whatever rest the last one left pending says nothing about it
+        DRAG_HIT.set(NONE);
         let has = unsafe { !hdrop_paths(o.ok().ok()).is_empty() };
         DRAG_HAS_FILES.set(has);
         unsafe {
@@ -153,6 +174,8 @@ impl IDropTarget_Impl for BarDropT_Impl {
     fn DragLeave(&self) -> windows::core::Result<()> {
         DRAG_HAS_FILES.set(false);
         let bar = HWND(self.bar as *mut _);
+        DRAG_HIT.set(NONE);
+        unsafe { KillTimer(bar.0, 45) }; // the drag left the bar: no window comes up on its behalf
         unsafe { light(bar, NONE) };
         if let Some(h) = &self.helper {
             unsafe { let _ = h.DragLeave(); }
@@ -161,6 +184,8 @@ impl IDropTarget_Impl for BarDropT_Impl {
     }
     fn Drop(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
         DRAG_HAS_FILES.set(false);
+        DRAG_HIT.set(NONE);
+        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // the drop itself decides what happens; the release ends the rest
         if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe { let _ = h.Drop(obj, &p, *e); }
@@ -197,5 +222,19 @@ pub(crate) unsafe fn install(bar: *mut std::ffi::c_void) {
 pub(crate) unsafe fn uninstall(bar: *mut std::ffi::c_void) {
     if INSTALLED.take() {
         let _ = RevokeDragDrop(HWND(bar));
+    }
+}
+
+/// Timer 45 on the bar (armed by `rest_bring`): the drag has rested on one app button, so its first window comes
+/// forward. `DRAG_HIT` is fresh here: DragOver answers until the drag leaves, and DragLeave kills this timer.
+pub(crate) unsafe fn bring_rest(bar: *mut std::ffi::c_void) {
+    KillTimer(bar, 45);
+    let h = DRAG_HIT.get();
+    if h < 1 {
+        return;
+    }
+    let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| b.wins.first().copied()));
+    if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) {
+        bring(w);
     }
 }
