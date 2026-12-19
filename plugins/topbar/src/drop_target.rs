@@ -29,10 +29,11 @@ thread_local! {
     static CANCEL_FRESH: Cell<bool> = const { Cell::new(true) }; // false once the cancel was sent, until the button comes back up
 }
 
-/// How long a drag rests on one app button before its app comes forward. A rest, not the first touch: sweeping
-/// across the bar with a file in hand must not yank every window it passes over to the front. 150 ms: the report
-/// read the first 300 ms as the bar taking forever (#265).
-const BRING_REST_MS: u32 = 150;
+/// How long a drag rests on one app button before its app comes forward: one drag tick, just enough to keep the hit
+/// test from flickering between neighbouring buttons. Even the 150 ms this used to wait read as the bar taking
+/// forever (#265), so the app now comes up the moment the drag settles on its button — and moving the file on to
+/// the next button brings that app up just as instantly, its window covering the screen as it arrives.
+const BRING_REST_MS: u32 = 30;
 
 /// The tick of timer 46 while a drag is over the bar: the jobs that must keep running while the pointer holds
 /// still, because DragOver only answers while it moves.
@@ -251,7 +252,7 @@ pub(crate) unsafe fn bring_rest(bar: *mut std::ffi::c_void) {
     }
     let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| b.wins.first().copied()));
     if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) {
-        bring(w);
+        bring_fast(w); // no restore confirmation on this thread: the tick that runs this must not stall
     }
 }
 
