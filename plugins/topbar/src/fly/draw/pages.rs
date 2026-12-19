@@ -353,8 +353,8 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                 }
                 for (i, n) in nets.iter().enumerate() {
                     let rc = rs[i].0;
-                    // rows fade in one after another when the panel opens
-                    let t = ease(((age - 40.0 * i as f32) / 220.0).clamp(0.0, 1.0));
+                    // rows fade in one after another when the panel opens (all there at once with animation effects off)
+                    let t = if winrust_common::motion::enabled() { ease(((age - 40.0 * i as f32) / 220.0).clamp(0.0, 1.0)) } else { 1.0 };
                     if t < 1.0 {
                         BUSY.set(true);
                     }
@@ -445,10 +445,10 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
             SelectObject(dc, f_txt);
             text(dc, "VPN", vr, pal().accent, DT_CENTER);
         }
-        // the right-click menu unfolds downward from where it was opened
+        // the right-click menu unfolds downward from where it was opened (drawn whole with animation effects off)
         if let Some((ssid, mx, my, t0)) = CTX.with_borrow(|c| c.clone()) {
             let items = ctx_items(&ssid);
-            let t = ease((now_ms().saturating_sub(t0) as f32 / 150.0).min(1.0));
+            let t = if winrust_common::motion::enabled() { ease((now_ms().saturating_sub(t0) as f32 / 150.0).min(1.0)) } else { 1.0 };
             if t < 1.0 {
                 BUSY.set(true);
             }
@@ -787,6 +787,9 @@ pub(super) unsafe fn paint_start(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: HFONT
                 let box_rc = tile_inset(rc);
                 let pulse = match item {
                     crate::start_pins::StartItem::App(path) => JUST.with_borrow(|j| {
+                        if !winrust_common::motion::enabled() {
+                            return 0.0f32;
+                        }
                         let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                         if age < 1.0 && !j.0.is_empty() && path.eq_ignore_ascii_case(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                     }),
@@ -810,6 +813,9 @@ pub(super) unsafe fn paint_start(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: HFONT
                 let Some(app) = f.get(*idx).and_then(|&ai| apps.get(ai)) else { continue };
                 let box_rc = if *tile { tile_inset(rc) } else { rc };
                 let pulse = JUST.with_borrow(|j| {
+                    if !winrust_common::motion::enabled() {
+                        return 0.0f32;
+                    }
                     let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                     if age < 1.0 && !j.0.is_empty() && app.path == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                 });

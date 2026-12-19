@@ -273,6 +273,7 @@ impl App for Glass {
     fn setup(&mut self, ctx: &mut Context) {
         ctx.theme.dark = true;
         ctx.theme.accent = hex(ACCENTS[self.accent].2);
+        ctx.theme.reduce_motion = !winrust_common::motion::enabled(); // Windows' animation effects (see rust-glass)
         if let Some((w, h, px)) = self.wall.take() {
             self.wall_size = (w as f32, h as f32);
             self.wall_id = Some(ctx.add_image(w, h, px));
@@ -286,6 +287,7 @@ impl App for Glass {
         let screen = ctx.screen;
         ctx.theme.dark = true;
         ctx.theme.accent = hex(ACCENTS[self.accent].2);
+        ctx.theme.reduce_motion = !winrust_common::motion::enabled(); // Windows' animation effects (reread while open)
         // the wallpaper, cropped to fill the window
         match self.wall_id {
             Some(id) => {
