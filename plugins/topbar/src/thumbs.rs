@@ -115,19 +115,19 @@ fn fit_thumbnail(area: RECT, src: SIZE) -> Option<RECT> {
 
 /// DWM may draw a live or retained frame over a card. A successful registration alone does not mean a frame exists.
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<Option<Thumbnail>> {
-    register_cards(host, wins, rects, false)
+    register_cards(host, wins, rects, &[])
 }
 
-unsafe fn register_cards(host: HWND, wins: &[HWND], rects: &[RECT], media: bool) -> Vec<Option<Thumbnail>> {
+unsafe fn register_cards(host: HWND, wins: &[HWND], rects: &[RECT], media: &[bool]) -> Vec<Option<Thumbnail>> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
-    wins.iter().zip(rects).map(|(&w, r)| {
+    wins.iter().zip(rects).enumerate().map(|(k, (&w, r))| {
         let mut affinity = WDA_NONE;
         if GetWindowDisplayAffinity(w, &mut affinity) != 0 && affinity != WDA_NONE { return None; }
         let mut id = 0isize;
         if DwmRegisterThumbnail(host, w, &mut id) != 0 { return None; }
         let mut src = SIZE { cx: 0, cy: 0 };
-        let destination = (DwmQueryThumbnailSourceSize(id, &mut src) >= 0).then(|| fit_thumbnail(preview_area_with(r, media), src)).flatten();
+        let destination = (DwmQueryThumbnailSourceSize(id, &mut src) >= 0).then(|| fit_thumbnail(preview_area_with(r, media.get(k).copied().unwrap_or(false)), src)).flatten();
         let Some(destination) = destination else {
             DwmUnregisterThumbnail(id);
             return None;
@@ -161,10 +161,11 @@ pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<Option<Thumbnail>>) {
 /// Paints the cards (background, title row with icon and close box, big icon where DWM shows no preview) of `host`.
 /// `sel` gets the accent ring; a separately hovered Alt+Tab card also shows its close box.
 pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<Thumbnail>], sel: Option<usize>, hover: Option<usize>) {
-    paint_cards(host, wins, rects, ids, sel, hover, false, None);
+    paint_cards(host, wins, rects, ids, sel, hover, &[], None);
 }
 
-unsafe fn paint_cards(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<Thumbnail>], sel: Option<usize>, hover: Option<usize>, media: bool, media_hot: Option<(usize, u8)>) {
+/// `media` says which cards belong to the playing media session and carry the transport strip (#572).
+unsafe fn paint_cards(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<Thumbnail>], sel: Option<usize>, hover: Option<usize>, media: &[bool], media_hot: Option<(usize, u8)>) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(host, &mut ps);
     let mut r: RECT = zeroed();
@@ -182,6 +183,7 @@ unsafe fn paint_cards(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<T
     for (k, (&w, c)) in wins.iter().zip(rects).enumerate() {
         let on = sel == Some(k);
         let pointed = hover == Some(k);
+        let media_here = media.get(k).copied().unwrap_or(false);
         let inner = RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) };
         if on {
             fill(mem, *c, pal().accent, sc(12));
@@ -209,12 +211,12 @@ unsafe fn paint_cards(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<T
         }
         // Some windows register a thumbnail without supplying pixels. Paint the large icon anyway,
         // entirely under the destination so a frame, when available, covers it without a second icon showing.
-        let a = ids.get(k).and_then(Option::as_ref).map_or_else(|| preview_area_with(c, media), |thumb| thumb.destination);
+        let a = ids.get(k).and_then(Option::as_ref).map_or_else(|| preview_area_with(c, media_here), |thumb| thumb.destination);
         let s = sc(48).min(a.right - a.left).min(a.bottom - a.top);
         if s > 0 {
             DrawIconEx(mem, (a.left + a.right - s) / 2, (a.top + a.bottom - s) / 2, ic, s, s, 0, null_mut(), DI_NORMAL);
         }
-        if media {
+        if media_here {
             let playing = crate::quick::MEDIA.lock().unwrap().as_ref().is_some_and(|m| m.playing);
             let sep_y = c.bottom - sc(MEDIA_H);
             fill(mem, RECT { left: c.left + sc(8), top: sep_y, right: c.right - sc(8), bottom: sep_y + 1 }, pal().line, 0);
@@ -256,7 +258,7 @@ struct PvState {
     rects: Vec<RECT>,
     ids: Vec<Option<Thumbnail>>,
     sel: Option<usize>,
-    media: bool,
+    media: Vec<bool>,
     media_hot: Option<(usize, u8)>,
     cx: i32,
 }
@@ -266,12 +268,14 @@ enum PreviewHold {
     Hover, // hides 300 ms after the pointer leaves both the preview and its button
     WaitingRelease, // opened from a menu header: ignore releasing the click that opened it
     Pinned(isize), // stays up until hovered, Escape, another flyout, focus change, or an outside click
+    Clicked(isize), // opened by clicking a grouped button: like Pinned, but the pointer being anywhere on the bar keeps it too
 }
 
 #[derive(Clone, Copy)]
 struct HoldInput {
     inside: bool,
     on_btn: bool,
+    over_bar: bool,
     down: bool,
     esc: bool,
     fly_open: bool,
@@ -320,6 +324,19 @@ fn step_hold(hold: PreviewHold, away: u64, now: u64, i: HoldInput) -> HoldStep {
                 HoldStep::Keep(PreviewHold::Pinned(saved_fg), 0)
             }
         }
+        PreviewHold::Clicked(saved_fg) => {
+            if i.esc || i.fly_open || (!i.inside && !i.over_bar && (i.down || i.fg != saved_fg)) {
+                HoldStep::Hide
+            } else if i.inside || i.on_btn || i.over_bar {
+                HoldStep::Keep(PreviewHold::Clicked(saved_fg), 0)
+            } else if away == 0 {
+                HoldStep::Keep(PreviewHold::Clicked(saved_fg), now)
+            } else if now.saturating_sub(away) > 300 {
+                HoldStep::Hide
+            } else {
+                HoldStep::Keep(PreviewHold::Clicked(saved_fg), away)
+            }
+        }
     }
 }
 
@@ -335,40 +352,61 @@ thread_local! {
     static PV_HOLD: Cell<PreviewHold> = const { Cell::new(PreviewHold::Hover) };
 }
 
-/// True when any window in `wins` belongs to the active SMTC media session.
-unsafe fn has_media_for(wins: &[HWND]) -> bool {
-    let Some(app_id) = crate::quick::MEDIA.lock().unwrap().as_ref().map(|m| m.app_id.clone()) else {
-        return false;
+/// Which of `wins` belong to the active SMTC media session: only these cards carry the transport strip, so the
+/// controls never sit on a window the media does not belong to. The session names its app (an AppUserModelID or exe);
+/// when several windows of that app could be the player and the track title is distinctive, only the windows whose own
+/// title carries the track count.
+unsafe fn media_for(wins: &[HWND]) -> Vec<bool> {
+    let Some(m) = crate::quick::MEDIA.lock().ok().and_then(|g| g.clone()) else {
+        return vec![false; wins.len()];
     };
-    wins.iter().any(|&w| crate::quick::media_matches_app(&app_id, &exe_of(w), &win_aumid(w)))
+    let matched: Vec<bool> = wins.iter().map(|&w| crate::quick::media_matches_app(&m.app_id, &exe_of(w), &win_aumid(w))).collect();
+    if matched.iter().filter(|&&on| on).count() > 1 && m.title.trim().len() >= 4 {
+        let titles: Vec<String> = wins.iter().map(|&w| win_title(w)).collect();
+        narrow_by_title(&matched, &titles, &m.title)
+    } else {
+        matched
+    }
+}
+
+/// Narrows `matched` to the windows whose title carries the track, when that leaves some but not all of them out
+/// (none: the player names the track differently than the window does; all: it is no distinction). `matched` and
+/// `titles` run parallel.
+fn narrow_by_title(matched: &[bool], titles: &[String], track: &str) -> Vec<bool> {
+    let needle = track.trim().to_lowercase();
+    let narrowed: Vec<bool> = matched.iter().zip(titles).map(|(&on, t)| on && t.to_lowercase().contains(&needle)).collect();
+    let of = matched.iter().filter(|&&on| on).count();
+    let with = narrowed.iter().filter(|&&on| on).count();
+    if with > 0 && with < of { narrowed } else { matched.to_vec() }
 }
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
 pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
-    show_preview_inner(btn, cx, false)
+    show_preview_inner(btn, cx, PreviewHold::Hover)
 }
 
 /// Same as `show_preview`, but waits for the pointer to reach it (instead of hiding after 300 ms) so triggering from a tall menu header works (#713).
 pub(crate) unsafe fn show_preview_pinned(btn: i32, cx: i32) -> bool {
-    show_preview_inner(btn, cx, true)
+    show_preview_inner(btn, cx, if mouse_down() { PreviewHold::WaitingRelease } else { PreviewHold::Pinned(GetForegroundWindow() as isize) })
 }
 
-unsafe fn show_preview_inner(btn: i32, cx: i32, pinned: bool) -> bool {
+/// The click toggle on a grouped button: the same previews hovering shows, but they stay while the pointer is
+/// anywhere on the bar or the preview and hide when it leaves both, a click lands elsewhere, or Escape is pressed.
+pub(crate) unsafe fn show_preview_toggled(btn: i32, cx: i32) -> bool {
+    show_preview_inner(btn, cx, PreviewHold::Clicked(GetForegroundWindow() as isize))
+}
+
+unsafe fn show_preview_inner(btn: i32, cx: i32, hold: PreviewHold) -> bool {
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(btn as usize).map(|b| b.wins.clone()).unwrap_or_default()).into_iter().filter(|&w| IsWindow(w) != 0).collect();
     let pv = PVWND.get();
     if wins.is_empty() || pv.is_null() || btn <= 0 {
         return false;
     }
-    let hold = if pinned {
-        if mouse_down() { PreviewHold::WaitingRelease } else { PreviewHold::Pinned(GetForegroundWindow() as isize) }
-    } else {
-        PreviewHold::Hover
-    };
     PV_BTN.set(btn);
     PV_AWAY.set(0);
     PV_HOLD.set(hold);
     layout(pv, wins, cx);
-    SetTimer(pv, 1, if pinned { 50 } else { 150 }, None); // hides it once the pointer has left (or the user clicks away when pinned)
+    SetTimer(pv, 1, if matches!(hold, PreviewHold::WaitingRelease | PreviewHold::Pinned(_)) { 50 } else { 150 }, None); // hides it once the pointer has left (or the user clicks away when pinned)
     // Refresh SMTC in the background so media controls work even when Dynamic Island / Quick Settings haven't polled yet.
     let pv_raw = pv as usize;
     std::thread::spawn(move || {
@@ -379,10 +417,10 @@ unsafe fn show_preview_inner(btn: i32, cx: i32, pinned: bool) -> bool {
 }
 
 unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
-    let media = has_media_for(&wins);
+    let media = media_for(&wins);
     let pad = sc(GAP);
     let (scw, sch) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let card_h = sc(CARD_H + if media { MEDIA_H } else { 0 });
+    let card_h = sc(CARD_H + if media.iter().any(|&b| b) { MEDIA_H } else { 0 });
     let (mut rects, tw, th) = grid(wins.len(), scw - sc(16) - 2 * pad, sch / 2, sc(CARD_W), card_h, sc(GAP));
     rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
     let (w, h) = (tw + 2 * pad, th + 2 * pad);
@@ -396,7 +434,7 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
         let x = (cx - w / 2).min(scw - w - sc(4)).max(sc(4));
         SetWindowPos(pv, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
-    let ids = register_cards(pv, &wins, &rects, media);
+    let ids = register_cards(pv, &wins, &rects, &media);
     PV.set(PvState { wins, rects, ids, sel: None, media, media_hot: None, cx });
     InvalidateRect(pv, null(), 0);
 }
@@ -404,6 +442,12 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
 /// The app button whose previews are open (NONE: none are).
 pub(crate) fn preview_of() -> i32 {
     PV_BTN.get()
+}
+
+/// True when the previews of button `btn` are open on screen: the click toggle closes them again.
+pub(crate) unsafe fn preview_up(btn: i32) -> bool {
+    let pv = PVWND.get();
+    !pv.is_null() && IsWindowVisible(pv) != 0 && PV_BTN.get() == btn
 }
 
 pub(crate) unsafe fn hide_preview() {
@@ -423,22 +467,23 @@ pub(crate) unsafe fn hide_preview() {
 pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     match msg {
-        WM_PAINT => PV.with_borrow(|p| paint_cards(hwnd, &p.wins, &p.rects, &p.ids, p.sel, None, p.media, p.media_hot)),
+        WM_PAINT => PV.with_borrow(|p| paint_cards(hwnd, &p.wins, &p.rects, &p.ids, p.sel, None, &p.media, p.media_hot)),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         PV_MEDIA_REFRESH => {
             if IsWindowVisible(hwnd) == 0 { return 0; }
-            let (wins, had_media, cx) = PV.with_borrow(|p| (p.wins.clone(), p.media, p.cx));
+            let (wins, shown, cx) = PV.with_borrow(|p| (p.wins.clone(), p.media.clone(), p.cx));
             if wins.is_empty() { return 0; }
-            if has_media_for(&wins) != had_media {
+            let fresh = media_for(&wins);
+            if fresh != shown {
                 layout(hwnd, wins, cx);
-            } else if had_media {
+            } else if fresh.iter().any(|&b| b) {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_MOUSEMOVE => {
             let changed = PV.with_borrow_mut(|p| {
                 let k = card_at(&p.rects, x, y);
-                let mh = k.filter(|_| p.media).and_then(|idx| media_hit(&p.rects[idx], x, y).map(|b| (idx, b)));
+                let mh = k.filter(|&k| p.media.get(k).copied().unwrap_or(false)).and_then(|idx| media_hit(&p.rects[idx], x, y).map(|b| (idx, b)));
                 let c = p.sel != k || p.media_hot != mh;
                 p.sel = k;
                 p.media_hot = mh;
@@ -458,7 +503,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 SetTimer(hwnd, 1, 150, None);
                 return 0;
             }
-            let Some((k, w, r, media)) = PV.with_borrow(|p| card_at(&p.rects, x, y).map(|k| (k, p.wins[k], p.rects[k], p.media))) else { return 0 };
+            let Some((k, w, r, media)) = PV.with_borrow(|p| card_at(&p.rects, x, y).map(|k| (k, p.wins[k], p.rects[k], p.media.get(k).copied().unwrap_or(false)))) else { return 0 };
             if msg == WM_LBUTTONUP && media {
                 if let Some(j) = media_hit(&r, x, y) {
                     crate::quick::media(j);
@@ -489,9 +534,13 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let mut wr: RECT = zeroed();
             GetWindowRect(hwnd, &mut wr);
             let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+            let mut br: RECT = zeroed();
+            let bar = BAR.load(Relaxed) as HWND;
+            let over_bar = !bar.is_null() && GetWindowRect(bar, &mut br) != 0 && pt.x >= br.left && pt.x < br.right && pt.y >= br.top && pt.y < br.bottom;
             let hold = PV_HOLD.get();
             let input = HoldInput {
                 inside,
+                over_bar,
                 on_btn: HOT.get() == PV_BTN.get(),
                 down: hold != PreviewHold::Hover && mouse_down(),
                 esc: hold != PreviewHold::Hover && GetAsyncKeyState(VK_ESCAPE as i32) < 0,
@@ -584,7 +633,7 @@ mod tests {
     #[test]
     fn pinned_preview_waits_for_release_then_dismisses_cleanly() {
         use super::{HoldInput, HoldStep, PreviewHold, step_hold};
-        let idle = HoldInput { inside: false, on_btn: false, down: false, esc: false, fly_open: false, fg: 42 };
+        let idle = HoldInput { inside: false, on_btn: false, over_bar: false, down: false, esc: false, fly_open: false, fg: 42 };
         // while the opening click is still held, wait without hiding even outside the popup
         assert_eq!(step_hold(PreviewHold::WaitingRelease, 0, 100, HoldInput { down: true, ..idle }), HoldStep::Keep(PreviewHold::WaitingRelease, 0));
         // released inside hands straight off to normal hover; released outside pins with the current foreground window
@@ -604,5 +653,38 @@ mod tests {
         assert_eq!(step_hold(PreviewHold::Hover, 5_200, 5_500, idle), HoldStep::Keep(PreviewHold::Hover, 5_200));
         assert_eq!(step_hold(PreviewHold::Hover, 5_200, 5_501, idle), HoldStep::Hide);
         assert_eq!(step_hold(PreviewHold::Hover, 0, 5_200, HoldInput { inside: true, fly_open: true, ..idle }), HoldStep::Hide);
+    }
+
+    #[test]
+    fn clicked_previews_stay_while_the_pointer_is_on_the_bar() {
+        use super::{HoldInput, HoldStep, PreviewHold, step_hold};
+        let idle = HoldInput { inside: false, on_btn: false, over_bar: false, down: false, esc: false, fly_open: false, fg: 42 };
+        // the pointer anywhere on the bar (not only the button and the preview) keeps the clicked list up
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 0, 5_000, HoldInput { over_bar: true, ..idle }), HoldStep::Keep(PreviewHold::Clicked(42), 0));
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 0, 5_000, HoldInput { down: true, over_bar: true, ..idle }), HoldStep::Keep(PreviewHold::Clicked(42), 0));
+        // off both bar and preview they linger for the 300 ms grace, then hide
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 0, 5_000, idle), HoldStep::Keep(PreviewHold::Clicked(42), 5_000));
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 5_000, 5_300, idle), HoldStep::Keep(PreviewHold::Clicked(42), 5_000));
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 5_000, 5_301, idle), HoldStep::Hide);
+        // a click elsewhere, another window in front, Escape, or an open flyout ends them at once
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 5_000, 5_100, HoldInput { down: true, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 5_000, 5_100, HoldInput { fg: 99, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 5_000, 5_100, HoldInput { esc: true, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Clicked(42), 0, 5_100, HoldInput { fly_open: true, ..idle }), HoldStep::Hide);
+    }
+
+    #[test]
+    fn the_track_title_picks_the_window_it_plays_in() {
+        use super::narrow_by_title;
+        let matched = [true, true];
+        let titles = vec!["Neon River - YouTube — Chrome".to_string(), "Downloads — Chrome".to_string()];
+        assert_eq!(narrow_by_title(&matched, &titles, "Neon River"), vec![true, false]);
+        // no window carries the track (the player names it differently): the whole app keeps the transport
+        assert_eq!(narrow_by_title(&matched, &titles, "Some other song"), matched.to_vec());
+        let both = vec!["Neon River".to_string(), "Neon River (live)".to_string()];
+        assert_eq!(narrow_by_title(&matched, &both, "Neon River"), matched.to_vec());
+        // one window of the app is never narrowed: the session already belongs to that app alone
+        assert_eq!(narrow_by_title(&[true], &["Downloads — Chrome".to_string()], "Neon River"), vec![true]);
+        assert_eq!(narrow_by_title(&[false, false], &titles, "Neon River"), vec![false, false]);
     }
 }
