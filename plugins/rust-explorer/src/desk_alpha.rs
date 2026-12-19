@@ -979,7 +979,7 @@ mod tests {
                 s.icon_px = 48;
                 s.items = vec![ItemLayout {
                     idx: 0, name: "App".into(), sys_idx: 0, cx, iy, lbl_top: iy + 53, max_lbl_w: 68,
-                    tile: RECT { left: 1, top: 1, right: 75, bottom: 80 }, sel: false, drop_lit: false,
+                    tile: RECT { left: 1, top: 1, right: 75, bottom: 80 }, sel: false, drop_lit: false, clip: 0,
                 }];
             });
             SUPPRESS_POST.set(true);
