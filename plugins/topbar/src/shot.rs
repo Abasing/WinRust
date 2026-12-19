@@ -308,7 +308,7 @@ unsafe fn notice(bar: HWND, path: &str, plain: String) {
 unsafe fn arm(bar: HWND) {
     if show_tip(String::new(), GetSystemMetrics(SM_CXSCREEN) / 2, true) {
         DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(NOTICE_MS)));
-        SetTimer(bar, 6, 100, None); // timer 6 ticks the fade line and, in the end, takes the bar away
+        SetTimer(bar, 6, 50, None); // timer 6 ticks the fade line (twice a second per cent: it slides, not steps) and, in the end, takes the bar away
     } else {
         forget_notice(); // a fullscreen app holds the tip down: nothing is on screen to hold on to
         hide_tip(bar);
