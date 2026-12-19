@@ -210,7 +210,7 @@ fn slots(dc: HDC, f: HFONT, t: &[String]) -> Vec<i32> {
         let want = if sam.contains('\n') {
             sam.lines().map(|l| unsafe { text_size(dc, f, l).0 }).max().unwrap_or(0) + 2 * sc(PAD)
         } else {
-            unsafe { text_size(dc, f, sam).0 } + 2 * sc(PAD)
+            (unsafe { text_size(dc, f, sam).0 }) + 2 * sc(PAD)
         };
         let want = (want + cell - 1) / cell * cell; // a digit more is a whole cell, never half of one
         if want > g.1[i] {
