@@ -141,9 +141,19 @@ pub(crate) fn shifted(order: &mut [Item], i: Item, up: bool) -> bool {
     if n < 2 {
         return true;
     }
-    let item = order.remove(p); // taken out and put back one place over, so the others follow it
-    let to = if up { if p == 0 { n - 1 } else { p - 1 } } else { if p == n - 1 { 0 } else { p + 1 } };
-    order.insert(to.min(order.len()), item);
+    // the item steps over its neighbour, one place at a time; past an end it wraps: the first item up
+    // turns into the last row, the last item down into the first
+    if up {
+        if p == 0 {
+            order.rotate_left(1);
+        } else {
+            order[p - 1..=p].rotate_right(1);
+        }
+    } else if p == n - 1 {
+        order.rotate_right(1);
+    } else {
+        order[p..=p + 1].rotate_left(1);
+    }
     true
 }
 
