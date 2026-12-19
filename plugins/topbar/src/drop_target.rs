@@ -148,7 +148,7 @@ impl BarDropT {
 
 impl IDropTarget_Impl for BarDropT_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
-        KillTimer(HWND(self.bar as *mut _).0, 45); // a new drag: whatever rest the last one left pending says nothing about it
+        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // a new drag: whatever rest the last one left pending says nothing about it
         DRAG_HIT.set(NONE);
         let has = unsafe { !hdrop_paths(o.ok().ok()).is_empty() };
         DRAG_HAS_FILES.set(has);
@@ -175,7 +175,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
         DRAG_HAS_FILES.set(false);
         let bar = HWND(self.bar as *mut _);
         DRAG_HIT.set(NONE);
-        KillTimer(bar.0, 45); // the drag left the bar: no window comes up on its behalf
+        unsafe { KillTimer(bar.0, 45) }; // the drag left the bar: no window comes up on its behalf
         unsafe { light(bar, NONE) };
         if let Some(h) = &self.helper {
             unsafe { let _ = h.DragLeave(); }
@@ -185,7 +185,7 @@ impl IDropTarget_Impl for BarDropT_Impl {
     fn Drop(&self, o: Ref<'_, IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> windows::core::Result<()> {
         DRAG_HAS_FILES.set(false);
         DRAG_HIT.set(NONE);
-        KillTimer(HWND(self.bar as *mut _).0, 45); // the drop itself decides what happens; the release ends the rest
+        unsafe { KillTimer(HWND(self.bar as *mut _).0, 45) }; // the drop itself decides what happens; the release ends the rest
         if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe { let _ = h.Drop(obj, &p, *e); }
