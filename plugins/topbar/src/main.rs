@@ -474,7 +474,7 @@ const SET_OVERLAY: u32 = WM_USER + 79;
 
 
 thread_local! {
-    static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static FONTS: Cell<[([HFONT; 4], u64); 2]> = const { Cell::new([([null_mut(); 4], 0); 2]) }; // the last two sets: the primary scale and that of a monitor with its own DPI
 }
 
 // ---------- input ----------
