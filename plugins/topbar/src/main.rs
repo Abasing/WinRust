@@ -267,8 +267,8 @@ static USAGE: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None); // launche
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock }
-pub(crate) const OPTS: [(Opt, &str); 42] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, NetWidget, NoSnip, FitContent, IslandKeepOpen, IndicatorStyle, StartGrid, NoDiscordCount, IslandRest, IslandQuiet, StartAll, ShotAlways, ShotNoClip, ShotNoFile, ShotFormat, ShotQuality, ShotUpload, ShotKey, NoIconContrast, FloatDock, GroupClick }
+pub(crate) const OPTS: [(Opt, &str); 43] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -311,6 +311,7 @@ pub(crate) const OPTS: [(Opt, &str); 42] = [
     (Opt::ShotUpload, "topbar-shot-upload.txt"),
     (Opt::ShotKey, "topbar-shot-key.txt"),
     (Opt::NoIconContrast, "topbar-no-icon-contrast.txt"), // 1: draw icons with their own colours, no contrast correction (#533)
+    (Opt::GroupClick, "topbar-group-click.txt"), // grouped button left-click: 0 previews (the click toggle), 1 last active (minimize), 2 last active (cycle)
 ];
 
 thread_local! {
@@ -649,14 +650,17 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     }
                 }
                 (Some(&w), false) => close_window(w), // right / middle click
-                // several windows of one app: the click toggles the hover list (the same previews hovering shows);
-                // the app menu stays on the right click
+                // several windows of one app: the GroupClick mode takes the click when one is picked (minimize or
+                // cycle the app's windows); otherwise the click toggles the hover list (the same previews hovering
+                // shows), and the app menu stays on the right click
                 (Some(_), true) if wins.len() > 1 => {
-                    let bar = BAR.load(Relaxed) as HWND;
-                    if thumbs::preview_up(h) {
-                        thumbs::hide_preview();
-                    } else if !thumbs::show_preview_toggled(h, tip_cx(&bar_layout(bar), h)) {
-                        app_menu(bar, h); // no preview window yet: the menu still shows the list (#358)
+                    if !click_group(&wins) {
+                        let bar = BAR.load(Relaxed) as HWND;
+                        if thumbs::preview_up(h) {
+                            thumbs::hide_preview();
+                        } else if !thumbs::show_preview_toggled(h, tip_cx(&bar_layout(bar), h)) {
+                            app_menu(bar, h); // no preview window yet: the menu still shows the list (#358)
+                        }
                     }
                 }
                 (Some(&w), true) => {
