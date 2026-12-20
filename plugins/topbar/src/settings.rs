@@ -144,6 +144,8 @@ unsafe fn reset_section(h: HWND, s: usize) {
             st::set_floating(false);
             off!(Opt::HideDelay, Opt::FitContent, Opt::AppIconPx, Opt::NoIconContrast, Opt::IndicatorStyle, Opt::FontPct, Opt::FloatDock);
             reload_icons();
+            refresh_buttons();
+            second::invalidate();
             relook(true);
         }
         3 => {
@@ -153,6 +155,7 @@ unsafe fn reset_section(h: HWND, s: usize) {
             off!(Opt::StartFirst, Opt::NeverCombine, Opt::NoSearch, Opt::SearchPill, Opt::NoTaskView, Opt::NoStore, Opt::StartGrid, Opt::StartAll, Opt::NoDiscordCount, Opt::Keyboard, Opt::NoGear, Opt::CpuWidget, Opt::MemWidget, Opt::NetWidget, Opt::CompactStats);
             crate::set_power_shown(true);
             refresh_buttons();
+            second::invalidate();
             relook(true);
         }
         4 => {
