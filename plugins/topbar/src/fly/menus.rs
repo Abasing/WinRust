@@ -167,15 +167,37 @@ pub(crate) fn bar_menu_label(i: crate::barmenu::Item, op: u8) -> String {
     }
 }
 
-/// Right-click menu of an empty spot of the bar: the items the user chose, in the order they chose (barmenu.rs).
-/// Every row the bar had is still in the catalog — what shows, and where, is the user's now, and the Windows 10
-/// arrangements (cascade, stacked, side by side, show the desktop, lock) are new rows of the same menu. The last
-/// arrangement offers its undo first, like Windows 10's menu does.
+/// Whether an item of the bar's menu has something to stand for on this bar (the settings' editor asks the
+/// same, so its picture and the menu cannot disagree).
+pub(crate) fn available(i: crate::barmenu::Item) -> bool {
+    use crate::barmenu::Item as B;
+    match i {
+        // Oxid's own settings (a program next to the bar), an item of the same menu on the macOS style
+        B::Oxid => std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).is_some_and(|p| p.exists()) && crate::mac(),
+        B::Purge => crate::purge_installed(),
+        B::Opacity => !crate::mac(),
+        _ => true,
+    }
+}
+
+/// The keyboard hint of an item of the bar's menu, shown at its right end ("" = none).
+pub(crate) fn bar_menu_hint(i: crate::barmenu::Item) -> &'static str {
+    use crate::barmenu::Item as B;
+    match i {
+        B::WinSettings => "Win+I",
+        B::ShowDesktop => "Win+D",
+        B::TaskMgr => "Ctrl+Shift+Esc",
+        _ => "",
+    }
+}
+
+/// Right-click menu of an empty spot of the bar: the items the user chose, in the order they chose (barmenu.rs),
+/// with the dividers they put between them. Every row the bar had is still in the catalog — what shows, and
+/// where, is the user's now, and the Windows 10 arrangements (cascade, stacked, side by side, show the desktop,
+/// lock) are new rows of the same menu. The last arrangement offers its undo first, like Windows 10's menu does.
 pub fn context_menu(x: i32) {
     use crate::barmenu::Item as B;
     let op = i18n::style::bar_opacity();
-    // Oxid's own settings (a program next to the bar), an item of the same menu on the macOS style
-    let glass = if crate::mac() { std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).filter(|p| p.exists()) } else { None };
     let mut items: Vec<MItem> = Vec::new();
     let mut ids: Vec<Option<B>> = Vec::new();
     if let Some(kind) = crate::arrange::undo_kind() {
@@ -186,36 +208,21 @@ pub fn context_menu(x: i32) {
         }));
         ids.push(None);
     }
-    for i in crate::barmenu::order() {
-        // an item that has nothing to stand for on this bar (Oxid without the glass style, the cleaner's junk
-        // row without the purge installed) does not take its place: the room stays empty there
-        let available = match i {
-            B::Oxid => glass.is_some(),
-            B::Purge => crate::purge_installed(),
-            B::Opacity => !crate::mac(),
-            _ => true,
-        };
-        if !available {
-            continue;
-        }
+    for (i, sep) in crate::barmenu::shown(&crate::barmenu::order(), available) {
         let mut it = MItem::new(bar_menu_label(i, op));
         if matches!(i, B::Lock) {
             it = it.on(crate::arrange::locked());
         }
-        // Windows 10's breaks: before Lock the taskbar, before the bar's settings, before the danger rows
-        if matches!(i, B::Lock | B::BarSettings | B::Purge | B::CloseBar) {
+        if sep {
             it = it.sep();
         }
-        match i {
+        if matches!(i, B::WinSettings) {
             // the shortcut that opens Windows' settings is configurable (rust-shortcuts): show the user's binding,
             // "Win+I" only while it is untouched — the fixed menu on main did the same
-            B::WinSettings => {
-                let k = i18n::shortcuts::get(i18n::shortcuts::Action::ShellOpenSettings);
-                it = if k.is_none() { it.hint("Win+I") } else { it.hint(k.format()) };
-            }
-            B::ShowDesktop => it = it.hint("Win+D"),
-            B::TaskMgr => it = it.hint("Ctrl+Shift+Esc"),
-            _ => {}
+            let k = i18n::shortcuts::get(i18n::shortcuts::Action::ShellOpenSettings);
+            it = if k.is_none() { it.hint(bar_menu_hint(i)) } else { it.hint(k.format()) };
+        } else if !bar_menu_hint(i).is_empty() {
+            it = it.hint(bar_menu_hint(i));
         }
         if matches!(i, B::CloseBar) {
             it = it.danger();
@@ -246,6 +253,7 @@ pub fn context_menu(x: i32) {
                 crate::settings::relook(false);
             }
             Some(B::Oxid) => {
+                let glass = std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).filter(|p| p.exists());
                 if let Some(exe) = glass.as_ref() {
                     let _ = winrust_common::launch::executable_args(exe, &[]); // as the session user when the bar runs elevated
                 }

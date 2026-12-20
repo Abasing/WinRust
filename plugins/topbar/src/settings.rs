@@ -15,6 +15,7 @@ const ROW: i32 = 44;
 enum Hit {
     Side(usize),
     Row(usize),
+    MenuRow(usize), // a row of the Bar menu editor's picture of the menu
     Chip(usize, usize),
     Search,
 }
@@ -22,6 +23,7 @@ enum Hit {
 enum Kind {
     Head,
     Note, // a paragraph under the rows: wraps, and its row grows to fit it
+    MenuList, // the Bar menu editor's picture of the menu: it grows to fit the menu it draws
     Radio(bool),
     Toggle(bool),
     Choice(Vec<String>, Option<usize>), // chips at the right end, the current one lit
@@ -437,6 +439,13 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
 
 fn pct(v: impl std::fmt::Display) -> String {
     format!("{v} %")
+}
+
+/// Height of the Bar menu editor's picture of the menu, in logical px: the menu's own paddings, its rows, and
+/// the room a divider takes above the row it breaks.
+fn menu_preview_h() -> i32 {
+    let preview = crate::barmenu::shown(&crate::barmenu::order(), |_| true);
+    12 + preview.iter().map(|(_, sep)| if *sep { 9 } else { 0 } + crate::fly::menu_row_h()).sum::<i32>()
 }
 
 /// The settings window while it waits for a new screenshot hotkey (0: it does not).
@@ -1098,31 +1107,37 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v
         }
         9 => {
-            let order = crate::barmenu::order();
-            let n = order.len();
             let op = i18n::style::bar_opacity();
-            let mut v = vec![head(t!("Элементы меню", "The menu's items", ja: "メニューの項目", pt: "Itens do menu", zh: "菜单项目", es: "Elementos del menú", de: "Menüeinträge", fr: "Éléments du menu", tr: "Menü öğeleri", tw: "選單項目", ko: "메뉴 항목")).hint(t!("✕ — убрать из меню, ↑↓ — передвинуть", "✕ — remove from the menu, ↑↓ — move it", ja: "✕ — メニューから外す、↑↓ — 移動", pt: "✕ — tira do menu, ↑↓ — move", zh: "✕ — 从菜单移除，↑↓ — 移动", es: "✕ — quita del menú, ↑↓ — mueve", de: "✕ — aus dem Menü entfernen, ↑↓ — verschieben", fr: "✕ — retire du menu, ↑↓ — déplace", tr: "✕ — menüden kaldır, ↑↓ — taşı", tw: "✕ — 從選單移除，↑↓ — 移動", ko: "✕ — 메뉴에서 제거, ↑↓ — 이동"))];
-            for i in crate::barmenu::CATALOG {
-                let hint = match order.iter().position(|&x| x == i) {
-                    Some(p) => tf!("В меню · место {} из {}", "In the menu · place {} of {}", ja: "メニュー · {} / {} 番目", pt: "No menu · lugar {} de {}", zh: "菜单中 · 第 {} / {} 位", es: "En el menú · lugar {} de {}", de: "Im Menü · Platz {} von {}", fr: "Dans le menu · place {} sur {}", tr: "Menüde · {} / {} sırada", tw: "選單中 · 第 {} / {} 位", ko: "메뉴 · {} / {}번째", p + 1, n),
-                    None => t!("Скрыто", "Hidden", ja: "非表示", pt: "Ocultado", zh: "已隐藏", es: "Oculto", de: "Ausgeblendet", fr: "Masqué", tr: "Gizli", tw: "已隱藏", ko: "숨김").to_string(),
-                };
-                v.push(Row::new(crate::fly::menus::bar_menu_label(i, op), Kind::Choice(vec!["✕".into(), "↑".into(), "↓".into()], None), move |chip| {
-                    let mut order = crate::barmenu::order();
-                    match chip {
-                        0 => order.retain(|&x| x != i),
-                        1 => {
-                            crate::barmenu::shifted(&mut order, i, true);
-                        }
-                        _ => {
-                            crate::barmenu::shifted(&mut order, i, false);
-                        }
-                    }
-                    crate::barmenu::save(&order);
-                }).hint(hint));
+            let entries = crate::barmenu::order();
+            // the menu's own picture, edited where it stands: the chips sit on the rows of the menu itself
+            let mut v = vec![head(t!("Меню при правом клике", "The menu as a right click shows it", ja: "右クリックで表示されるメニュー", pt: "O menu como um clique direito o mostra", zh: "右键看到的菜单", es: "El menú tal como lo muestra un clic derecho", de: "Das Menü, wie ein Rechtsklick es zeigt", fr: "Le menu tel qu'un clic droit l'affiche", tr: "Sağ tıklamanın gösterdiği menü", tw: "右鍵顯示的選單", ko: "오른쪽 클릭으로 보이는 메뉴")).hint(t!("✕ — убрать · ↑↓ — передвинуть · ─ — разделитель над строкой", "✕ — remove · ↑↓ — move · ─ — a divider over the row", ja: "✕ — 削除 · ↑↓ — 移動 · ─ — 行の上に区切り線", pt: "✕ — tira · ↑↓ — move · ─ — um separador sobre a linha", zh: "✕ — 移除 · ↑↓ — 移动 · ─ — 在该行上方加分隔线", es: "✕ — quita · ↑↓ — mueve · ─ — un separador sobre la fila", de: "✕ — entfernen · ↑↓ — verschieben · ─ — Trennlinie über der Zeile", fr: "✕ — retire · ↑↓ — déplace · ─ — un séparateur au-dessus de la ligne", tr: "✕ — kaldır · ↑↓ — taşı · ─ — satırın üstüne ayraç", tw: "✕ — 移除 · ↑↓ — 移動 · ─ — 在該列上方加分隔線", ko: "✕ — 제거 · ↑↓ — 이동 · ─ — 행 위에 구분선"))];
+            v.push(Row::new(String::new(), Kind::MenuList, move |code| {
+                // a chip of the picture: its row and its action packed together (the row × 4 + the action)
+                let (e, a) = (code / 4, code % 4);
+                let preview = crate::barmenu::shown(&crate::barmenu::order(), |_| true);
+                let Some(&(item, _)) = preview.get(e) else { return };
+                let mut entries = crate::barmenu::order();
+                match a {
+                    0 => entries.retain(|en| !matches!(en, crate::barmenu::Entry::Item(x) if *x == item)),
+                    1 => _ = crate::barmenu::shifted(&mut entries, item, true),
+                    2 => _ = crate::barmenu::shifted(&mut entries, item, false),
+                    _ => _ = crate::barmenu::divided(&mut entries, item),
+                }
+                crate::barmenu::save(&entries);
+            }));
+            let hidden: Vec<crate::barmenu::Item> = crate::barmenu::CATALOG.iter().copied().filter(|i| !entries.iter().any(|e| matches!(e, crate::barmenu::Entry::Item(x) if x == i))).collect();
+            if !hidden.is_empty() {
+                v.push(head(t!("Вне меню", "Not in the menu", ja: "メニューにない項目", pt: "Fora do menu", zh: "不在菜单中", es: "Fuera del menú", de: "Nicht im Menü", fr: "Hors du menu", tr: "Menüde yok", tw: "不在選單中", ko: "메뉴에 없음")));
+                for i in hidden {
+                    v.push(Row::new(crate::fly::menus::bar_menu_label(i, op), Kind::Action, move |_| {
+                        let mut entries = crate::barmenu::order();
+                        entries.push(crate::barmenu::Entry::Item(i));
+                        crate::barmenu::save(&entries);
+                    }).hint(t!("Нажмите, чтобы вернуть", "Click to put it back", ja: "クリックで戻す", pt: "Clique para devolver", zh: "点击以放回", es: "Haz clic para devolverlo", de: "Klicken, um es zurückzuholen", fr: "Cliquez pour le remettre", tr: "Geri almak için tıkla", tw: "點擊以放回", ko: "클릭하여 되돌리기")));
+                }
             }
             v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
-                crate::barmenu::save(&crate::barmenu::CATALOG.to_vec());
+                crate::barmenu::save(&crate::barmenu::default_order());
             }));
             v
         }
@@ -1375,7 +1390,7 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     let armed = ARMED.replace(false);
     if r.confirm && !armed {
         ARMED.set(true);
-    } else if opt.is_some() || !matches!(r.kind, Kind::Choice(..)) {
+    } else if opt.is_some() || !matches!(r.kind, Kind::Choice(..) | Kind::MenuList) {
         (r.act)(opt.unwrap_or(0));
     }
     if IsWindow(h) == 0 {
@@ -1481,7 +1496,8 @@ unsafe fn paint(h: HWND) {
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_body, f_title, f_small, f_head, f_glyph) = (font(&face, 14, 400), font(&face, 24, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400));
+    let (f_body, f_title, f_small, f_head, f_glyph, f_menu) = (font(&face, 14, 400), font(&face, 24, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400), font(&face, 13, 400));
+    let f_gs = font(&gface, 11, 400); // the menu rows' own glyph size (the flyout draws its × and chevrons at 11)
     let of = SelectObject(dc, f_body);
     let hov = HOVER.get();
     let keys = KEYS.get();
@@ -1551,7 +1567,11 @@ unsafe fn paint(h: HWND) {
     // a note wraps to the width of the content and its row grows to fit; every other row is ROW high
     SelectObject(dc, f_small);
     let note = |rc: RECT| RECT { left: cl + sc(4), top: rc.top + sc(10), right: crt - sc(4), bottom: rc.bottom };
-    let heights: Vec<i32> = rs.iter().map(|r| if let Kind::Note = r.kind { ROW.max(wrapped_h(dc, &r.label, crt - cl - sc(8)) + 20) } else { ROW }).collect();
+    let heights: Vec<i32> = rs.iter().map(|r| match r.kind {
+        Kind::Note => ROW.max(wrapped_h(dc, &r.label, crt - cl - sc(8)) + 20),
+        Kind::MenuList => menu_preview_h(),
+        _ => ROW,
+    }).collect();
     let tops = row_tops(&heights);
     let scroll = SCROLL.get().min(max_scroll(tops[rs.len()], (ch as f32 / SCALE.get()) as i32));
     SCROLL.set(scroll);
@@ -1587,6 +1607,10 @@ unsafe fn paint(h: HWND) {
             let ws = wide(&r.label);
             let mut nr = note(rc);
             DrawTextW(dc, ws.as_ptr(), -1, &mut nr, DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
+            continue;
+        }
+        if let Kind::MenuList = r.kind {
+            paint_menu_list(dc, rc, cl, crt, i, f_menu, f_small, f_gs, &mut hits, hov);
             continue;
         }
         // Reverse hit testing gives the choice chips priority over their enclosing row.
@@ -1700,6 +1724,7 @@ unsafe fn paint(h: HWND) {
             }
             Kind::Danger => label_c = i18n::style::BAD,
             Kind::Head | Kind::Note | Kind::Field => {}
+            Kind::MenuList => {} // the picture draws itself (and its own chips) above
         }
         let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认", es: "Haz clic otra vez para confirmar", de: "Zum Bestätigen erneut klicken", fr: "Cliquez à nouveau pour confirmer", tr: "Onaylamak için tekrar tıkla", tw: "再按一下以確認", ko: "한 번 더 눌러 확인") } else { r.hint.as_str() };
         let mut hint_w = 0;
@@ -1728,13 +1753,80 @@ unsafe fn paint(h: HWND) {
     }
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_body, f_title, f_small, f_head, f_glyph] {
+    for f in [f_body, f_title, f_small, f_head, f_glyph, f_menu, f_gs] {
         DeleteObject(f);
     }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
     EndPaint(h, &ps);
+}
+
+/// The Bar menu editor's picture of the menu (the section's MenuList row): the menu drawn as a right click
+/// shows it — the flyout's own panel, row heights, dividers, colours and words — with the edit chips on every
+/// row, so the user edits what they are looking at. ✕ takes the row out, ↑↓ walk it past its neighbours, ─ puts
+/// a divider over the row or takes it back (the chip is lit while one stands). A row the bar cannot show right
+/// now (Oxid without the glass style, the junk row without the cleaner installed) stands dimmed and says so,
+/// but keeps its place: it is the user's to arrange all the same.
+unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_menu: HFONT, f_small: HFONT, f_gs: HFONT, hits: &mut Vec<(RECT, Hit)>, hov: Option<Hit>) {
+    let p = pal();
+    let entries = crate::barmenu::order();
+    let preview = crate::barmenu::shown(&entries, |_| true);
+    let op = i18n::style::bar_opacity();
+    let rh = sc(crate::fly::menu_row_h());
+    let (x0, w) = (cl + sc(8), sc(crate::fly::menu_width() + 84).min(crt - cl - sc(16)));
+    // the menu's own surface: the raised panel the flyout draws, its corners and hairline edge as well
+    let panel = RECT { left: x0, top: rc.top, right: x0 + w, bottom: rc.top + sc(menu_preview_h()) };
+    fill(dc, panel, if style().light() { mix(p.bg, p.dim, 0.3) } else { mix(p.bg, p.text, 0.12) }, sc(16));
+    fill(dc, RECT { left: panel.left + 1, top: panel.top + 1, right: panel.right - 1, bottom: panel.bottom - 1 }, p.bg, sc(16));
+    let (cw, gap) = (sc(24), sc(2));
+    let mut y = panel.top + sc(6);
+    for (e, (item, sep)) in preview.iter().enumerate() {
+        if *sep {
+            y += sc(9); // the room the divider takes above the row it breaks (the menu draws it 5 up)
+            fill(dc, RECT { left: panel.left + sc(6), top: y - sc(5), right: panel.right - sc(6), bottom: y - sc(5) + 1 }, p.line, 0);
+        }
+        let row = RECT { left: panel.left + sc(6), top: y, right: panel.right - sc(6), bottom: y + rh };
+        y += rh;
+        let danger = matches!(item, crate::barmenu::Item::CloseBar);
+        let shown_now = crate::fly::menus::available(*item);
+        let hot_row = hov == Some(Hit::MenuRow(e)) || matches!(hov, Some(Hit::Chip(ci, k)) if ci == ml_i && k / 4 == e);
+        if hot_row {
+            fill(dc, row, if danger { mix(p.bg, i18n::style::BAD, 0.22) } else { p.hover }, sc(8));
+        }
+        hits.push((row, Hit::MenuRow(e)));
+        let cy = (row.top + row.bottom) / 2;
+        let mut cx = row.right - sc(8) - cw * 4 - gap * 3;
+        for (a, glyph) in [(0usize, "\u{E711}"), (1, "\u{E70E}"), (2, "\u{E70D}"), (3, "\u{E921}")] {
+            let chip = RECT { left: cx, top: cy - sc(11), right: cx + cw, bottom: cy + sc(11) };
+            let hot_chip = hov == Some(Hit::Chip(ml_i, e * 4 + a));
+            let on = a == 3 && crate::barmenu::has_divider_above(&entries, *item);
+            if hot_chip {
+                fill(dc, chip, if danger { mix(p.bg, i18n::style::BAD, 0.22) } else { mix(p.bg, p.text, 0.12) }, sc(7));
+            } else if on {
+                fill(dc, chip, mix(p.bg, p.accent, 0.14), sc(7));
+            }
+            SelectObject(dc, f_gs);
+            text(dc, glyph, chip, if hot_chip { p.text } else if on { p.accent } else { mix(p.dim, p.bg, 0.2) }, DT_CENTER);
+            hits.push((chip, Hit::Chip(ml_i, e * 4 + a)));
+            cx += cw + gap;
+        }
+        // the check of Lock the taskbar, where the menu draws its own
+        if matches!(item, crate::barmenu::Item::Lock) && crate::arrange::locked() {
+            let d = sc(4);
+            fill(dc, RECT { left: cx - sc(8) - 2 * d, top: cy - d, right: cx - sc(8), bottom: cy + d }, p.accent, 2 * d);
+        }
+        // the row's words: the hint at the right end (the menu's shortcut, or why the row is dimmed)
+        let hint = if shown_now { crate::fly::menus::bar_menu_hint(*item).to_string() } else { t!("на этой панели его нет", "not on this bar", ja: "このバーには表示されない", pt: "não nesta barra", zh: "此任务栏不显示", es: "no en esta barra", de: "nicht auf dieser Leiste", fr: "pas sur cette barre", tr: "bu çubukta yok", tw: "此工作列不顯示", ko: "이 작업 표시줄에는 없음").to_string() };
+        let mut right = cx - sc(8);
+        if !hint.is_empty() {
+            SelectObject(dc, f_small);
+            right -= text_size(dc, f_small, &hint).0 + sc(8);
+            text(dc, &hint, RECT { left: row.left + sc(14), right: cx - sc(8), ..row }, mix(p.dim, p.bg, 0.25), DT_RIGHT);
+        }
+        SelectObject(dc, f_menu);
+        text(dc, &crate::fly::menus::bar_menu_label(*item, op), RECT { left: row.left + sc(14), right, ..row }, if danger { i18n::style::BAD } else if !shown_now { mix(p.text, p.bg, 0.55) } else { p.text }, DT_LEFT);
+    }
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1788,6 +1880,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     IN_SIDE.set(false); FOCUS.set(Some(i));
                     activate(h, i, None);
                 }
+                Some(Hit::MenuRow(_)) => {} // a row of the menu's picture: only its chips edit it
                 Some(Hit::Chip(i, k)) => {
                     SEARCH_F.set(false);
                     IN_SIDE.set(false); FOCUS.set(Some(i));

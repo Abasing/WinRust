@@ -834,11 +834,16 @@ thread_local! {
     // a menu of long names (the sound outputs) asks for more width: taken by the next menu() and kept while it is open
     static MENU_ADD: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // (for the next menu, of the open one)
 }
+/// The menu's width and row height without the open menu's own adjustments: the settings' Bar menu editor draws
+/// its picture of the menu at the same size (the Mac's menus are narrower and denser).
+pub(crate) fn menu_width() -> i32 { if crate::mac() { 252 } else { MW } }
+pub(crate) fn menu_row_h() -> i32 { if crate::mac() { 30 } else { MROW } }
+
 /// The menu's width, row height and header height: the Mac's menus are narrower and denser.
 fn mw() -> i32 {
-    (if crate::mac() { 252 } else { MW }) + MENU_ADD.get().1
+    menu_width() + MENU_ADD.get().1
 }
-fn mrow() -> i32 { if crate::mac() { 30 } else { MROW } }
+fn mrow() -> i32 { menu_row_h() }
 fn mhead_h() -> i32 { if crate::mac() { 50 } else { MHEAD_H } }
 
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
