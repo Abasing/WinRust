@@ -2,9 +2,8 @@
 # desktop). Removed from the PR once the GIFs are attached.
 name: demo-recording
 on:
-  push:
-    branches: [pr/fullscreen-slide]
-    paths: ['.github/workflows/demo.yml']
+  pull_request:
+    types: [opened, synchronize]
   workflow_dispatch:
 
 concurrency:
