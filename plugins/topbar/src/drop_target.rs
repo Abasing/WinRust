@@ -97,7 +97,12 @@ unsafe fn hdrop_paths(o: Option<&IDataObject>) -> Vec<String> {
 }
 
 /// The bar element under the pointer during a drag: the same hit test a click uses, in the bar's client pixels.
+/// A second bar runs its own layout (its tray, no Start), so it answers through its own hit test at its own
+/// monitor's scale — what OLE hands over is in screen pixels of whatever awareness the dragging side had.
 unsafe fn hit_at(bar: HWND, pt: &POINTL) -> i32 {
+    if second::is_bar(bar.0) {
+        return second::button_at_cursor(bar.0);
+    }
     let mut p = POINT { x: pt.x, y: pt.y };
     let _ = ScreenToClient(bar, &mut p); // BOOL: 0 when the window is gone; the next drag asks again
     hit(bar.0, p.x, p.y)
@@ -273,6 +278,82 @@ pub(crate) unsafe fn install(bar: *mut std::ffi::c_void) {
 pub(crate) unsafe fn uninstall(bar: *mut std::ffi::c_void) {
     if INSTALLED.take() {
         let _ = RevokeDragDrop(HWND(bar));
+    }
+}
+
+thread_local! {
+    // The drag hover of a bar that is no drop target (an elevated bar refuses OLE drags from normal-rights
+    // apps): the bar and button the held mouse is over and since when; 0 = already brought forward (once per rest)
+    static HOVER: Cell<(isize, i32, u64)> = const { Cell::new((0, NONE, 0)) };
+    static OWN_PRESS: Cell<bool> = const { Cell::new(false) }; // a held click of our own on a bar is no drag
+}
+
+/// A held click of our own on a bar (a button drag, a pill press) is no file drag: the poll ignores it.
+pub(crate) fn bar_press(down: bool) {
+    OWN_PRESS.set(down);
+    if down {
+        HOVER.set((0, NONE, 0));
+    }
+}
+
+/// A drag at rest on the button `h` of the bar `bar` (watched by the poll only: a drop target is asked by OLE
+/// itself): its app comes forward, once per rest.
+unsafe fn dwell(bar: isize, h: i32) {
+    let now = GetTickCount64();
+    let (was_bar, was, since) = HOVER.get();
+    if was_bar != bar || h != was {
+        HOVER.set((bar, h, now));
+    } else if since != 0 && now.saturating_sub(since) >= BRING_REST_MS as u64 {
+        HOVER.set((bar, h, 0));
+        if h >= 1 {
+            // The foreground window may be the source of a drag onto its own group. Skip it once, never cycle
+            // while the drag stays put: the last window of the group the user had in front comes up, else the
+            // button order.
+            let front = GetForegroundWindow();
+            let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| RECENT.with_borrow(|v| recent_pick(&b.wins, front, v))));
+            if let Some(w) = w.filter(|&w| IsWindow(w) != 0 && GetForegroundWindow() != w) {
+                bring_fast(w); // no restore confirmation on this thread: the tick that runs this must not stall
+            }
+        }
+    }
+}
+
+/// Drag hover for a bar that is no OLE drop target (an elevated bar refuses OLE drags from normal-rights apps):
+/// called on the language timer's tick, it watches the held mouse itself, so the bring still works at any
+/// integrity level. A bar with a live drop target does not need this (OLE asks DragOver on every move).
+pub(crate) unsafe fn poll() {
+    if INSTALLED.get() {
+        return;
+    }
+    let mut under: Option<(windows_sys::Win32::Foundation::HWND, bool)> = None;
+    if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
+        OWN_PRESS.set(false); // the release can happen outside our windows
+    } else if !OWN_PRESS.get() && BUTTON_DRAG.with_borrow(|d| d.is_none()) {
+        // real pixels, whatever the monitor's scale: the second bar is a per-monitor window
+        let ctx = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4_isize as _);
+        let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        let w = WindowFromPoint(p);
+        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(ctx);
+        if w == BAR.load(Relaxed) as windows_sys::Win32::Foundation::HWND {
+            under = Some((w, false));
+        } else if second::is_bar(w) {
+            under = Some((w, true));
+        }
+    }
+    match under {
+        Some((w, is_second)) => {
+            let h = if is_second {
+                second::button_at_cursor(w)
+            } else {
+                let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                GetCursorPos(&mut p);
+                let _ = windows_sys::Win32::Graphics::Gdi::ScreenToClient(w, &mut p);
+                hit(w, p.x, p.y)
+            };
+            dwell(w as isize, h);
+        }
+        None => HOVER.set((0, NONE, 0)),
     }
 }
 
