@@ -3,7 +3,11 @@
 
 use super::*;
 
-const BAR_SHOW_MS: f32 = 220.0;
+// the dock answers the pointer: in in a fifth of a second, out in a seventh (WinRust's bar keeps its calmer pace).
+// The wall-clock slide keeps these per style: same curve, the durations the two styles always had.
+const DOCK_SHOW_MS: f32 = 200.0;
+const DOCK_HIDE_MS: f32 = 150.0;
+const BAR_SHOW_MS: f32 = 380.0;
 const BAR_HIDE_MS: f32 = 240.0;
 const BAR_TIMER_MS: u32 = 4;
 
@@ -12,6 +16,8 @@ pub(super) struct BarSlide {
     t0: u64,
     p0: f32,
     target: f32,
+    show_ms: f32,
+    hide_ms: f32,
     last_pos: Option<(i32, i32)>,
 }
 
@@ -21,7 +27,7 @@ impl BarSlide {
         if span <= f32::EPSILON {
             return self.target;
         }
-        let dur = span * if self.target > self.p0 { BAR_SHOW_MS } else { BAR_HIDE_MS };
+        let dur = span * if self.target > self.p0 { self.show_ms } else { self.hide_ms };
         let t = (now.saturating_sub(self.t0) as f32 / dur).clamp(0.0, 1.0);
         self.p0 + (self.target - self.p0) * t
     }
@@ -154,9 +160,14 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     }
 }
 
+fn slide_durations() -> (f32, f32) {
+    if mac_dock() { (DOCK_SHOW_MS, DOCK_HIDE_MS) } else { (BAR_SHOW_MS, BAR_HIDE_MS) }
+}
+
 pub(super) fn bar_target() -> f32 {
-    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 }
+    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop,
+    // not in any style) — and the macOS dock while it lies over an app that fills the screen (fs_update sets DESK_HIDE for mac::covered)
+    if FULLSCREEN.load(Relaxed) || ((i18n::style::autohide() || mac_dock()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 }
 }
 
 pub(super) fn bar_sliding() -> bool {
@@ -205,7 +216,8 @@ pub(super) unsafe fn bar_anim(hwnd: HWND) {
         }
         return;
     }
-    BAR_SLIDE.set(Some(BarSlide { t0: now_ms(), p0: cur, target, last_pos: None }));
+    let (show_ms, hide_ms) = slide_durations();
+    BAR_SLIDE.set(Some(BarSlide { t0: now_ms(), p0: cur, target, show_ms, hide_ms, last_pos: None }));
     set_hi_res_timer(true);
     SetTimer(hwnd, 5, BAR_TIMER_MS, None);
 }
@@ -219,7 +231,8 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
         return;
     };
     if slide.target != target {
-        slide = BarSlide { t0: now, p0: BAR_P.get(), target, last_pos: slide.last_pos };
+        let (show_ms, hide_ms) = slide_durations();
+        slide = BarSlide { t0: now, p0: BAR_P.get(), target, show_ms, hide_ms, last_pos: slide.last_pos };
     }
     let p = slide.progress(now);
     BAR_P.set(p);
@@ -271,16 +284,23 @@ mod tests {
 
     #[test]
     fn bar_slide_tracks_wall_clock_without_frame_cap_or_reset() {
-        let slide = BarSlide { t0: 1000, p0: 0.0, target: 1.0, last_pos: None };
+        let slide = BarSlide { t0: 1000, p0: 0.0, target: 1.0, show_ms: 380.0, hide_ms: 240.0, last_pos: None };
         // A 150 ms DWM stall jumps to the real elapsed ratio rather than clamping dt to 50 ms.
-        assert!((slide.progress(1110) - 0.5).abs() < 0.01);
-        assert_eq!(slide.progress(1220), 1.0);
+        assert!((slide.progress(1190) - 0.5).abs() < 0.01);
+        assert_eq!(slide.progress(1380), 1.0);
         // Re-triggering toward the same target while in flight must not reset t0.
         assert!(!should_start_slide(Some(slide), 0.5, 1.0));
         // Reversing mid-slide restarts from the current progress with proportional remaining duration.
         assert!(should_start_slide(Some(slide), 0.5, 0.0));
-        let rev = BarSlide { t0: 2000, p0: 0.5, target: 0.0, last_pos: None };
+        let rev = BarSlide { t0: 2000, p0: 0.5, target: 0.0, show_ms: 380.0, hide_ms: 240.0, last_pos: None };
         assert!((rev.progress(2060) - 0.25).abs() < 0.01);
         assert_eq!(rev.progress(2120), 0.0);
+        // The dock keeps its faster timing: in in a fifth of a second, out in a seventh.
+        let dock = BarSlide { t0: 1000, p0: 0.0, target: 1.0, show_ms: 200.0, hide_ms: 150.0, last_pos: None };
+        assert!((dock.progress(1100) - 0.5).abs() < 0.01);
+        assert_eq!(dock.progress(1200), 1.0);
+        let dock_out = BarSlide { t0: 2000, p0: 1.0, target: 0.0, show_ms: 200.0, hide_ms: 150.0, last_pos: None };
+        assert!((dock_out.progress(2075) - 0.5).abs() < 0.01);
+        assert_eq!(dock_out.progress(2150), 0.0);
     }
 }

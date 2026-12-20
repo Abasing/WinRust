@@ -867,7 +867,7 @@ pub fn close() {
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
-        SetTimer(h, 3, 4, None);
+        SetTimer(h, 3, 15, None);
     }
 }
 
@@ -1281,13 +1281,10 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             force_fg(hw);
         }
         crate::liquid::note("open: focused");
-        if k == Kind::Start {
-            T0.set(now_ms());
-        }
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
-        SetTimer(hw, 3, 4, None);
+        SetTimer(hw, 3, 15, None);
     }
 }
 
