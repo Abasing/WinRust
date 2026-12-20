@@ -873,7 +873,7 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
         (Some(&t), Some(&b)) => (t, b),
         _ => (ROW * i as i32, ROW * (i as i32 + 1)),
     });
-    now.min(TOP + t).max(TOP + b + 12 - h)
+    now.min(t).max(TOP + b + 12 - h)
 }
 
 pub(crate) unsafe fn bar_settings() {
@@ -1422,11 +1422,14 @@ mod tests {
 
     #[test]
     fn scrolling_keeps_the_focused_row_in_view() {
-        assert_eq!(max_scroll(3, 600), 0);
-        assert_eq!(max_scroll(20, 600), TOP + ROW * 20 + 24 - 600);
+        let n = |rows: usize| ROW * rows as i32; // rows the last paint laid out all ROW high
+        assert_eq!(max_scroll(n(3), 600), 0);
+        assert_eq!(max_scroll(n(20), 600), TOP + n(20) + 24 - 600);
+        // the menu's picture is taller than a row: its own height rules the scroll
+        assert_eq!(max_scroll(2000, 600), TOP + 2000 + 24 - 600);
         assert_eq!(keep_visible(0, 2, 600), 0); // already in view
         let s = keep_visible(0, 19, 600);
-        assert!(TOP + ROW * 20 - s <= 600 && s > 0); // scrolled down just enough
+        assert!(TOP + n(20) - s <= 600 && s > 0); // scrolled down just enough
         assert_eq!(keep_visible(s, 0, 600), 0); // and back up for the first row
     }
 
