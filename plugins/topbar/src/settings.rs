@@ -1139,6 +1139,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
                 crate::barmenu::save(&crate::barmenu::default_order());
             }));
+            v.push(toggle(t!("Сочетания клавиш в меню", "Keyboard shortcuts in the menu", ja: "メニューのショートカット キー", pt: "Atalhos de teclado no menu", zh: "菜单中的快捷键", es: "Atajos de teclado en el menú", de: "Tastenkürzel im Menü", fr: "Raccourcis clavier dans le menu", tr: "Menüde kısayol tuşları", tw: "選單中的鍵盤快速鍵", ko: "메뉴의 키보드 단축키"), crate::opt(Opt::NoMenuHints) == 0, || flip(Opt::NoMenuHints)).hint(t!("Win+D у «Показать рабочий стол» и другие", "Win+D by 'Show the desktop' and the others", ja: "「デスクトップの表示」の Win+D など", pt: "Win+D em 'Mostrar a área de trabalho' e outros", zh: "“显示桌面”旁的 Win+D 等", es: "Win+D en 'Mostrar el escritorio' y otros", de: "Win+D bei „Desktop anzeigen“ und andere", fr: "Win+D à côté de « Afficher le Bureau », entre autres", tr: "'Masaüstünü göster' yanındaki Win+D ve diğerleri", tw: "「顯示桌面」旁的 Win+D 等", ko: "'바탕 화면 보이기'의 Win+D 등")));
             v
         }
         _ => vec![
@@ -1797,6 +1798,7 @@ unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_m
         hits.push((row, Hit::MenuRow(e)));
         let cy = (row.top + row.bottom) / 2;
         let mut cx = row.right - sc(8) - cw * 4 - gap * 3;
+        let chip_x0 = cx; // where the edit chips start: the words keep left of this
         for (a, glyph) in [(0usize, "\u{E711}"), (1, "\u{E70E}"), (2, "\u{E70D}"), (3, "\u{E921}")] {
             let chip = RECT { left: cx, top: cy - sc(11), right: cx + cw, bottom: cy + sc(11) };
             let hot_chip = hov == Some(Hit::Chip(ml_i, e * 4 + a));
@@ -1814,15 +1816,16 @@ unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_m
         // the check of Lock the taskbar, where the menu draws its own
         if matches!(item, crate::barmenu::Item::Lock) && crate::arrange::locked() {
             let d = sc(4);
-            fill(dc, RECT { left: cx - sc(8) - 2 * d, top: cy - d, right: cx - sc(8), bottom: cy + d }, p.accent, 2 * d);
+            fill(dc, RECT { left: chip_x0 - sc(8) - 2 * d, top: cy - d, right: chip_x0 - sc(8), bottom: cy + d }, p.accent, 2 * d);
         }
-        // the row's words: the hint at the right end (the menu's shortcut, or why the row is dimmed)
-        let hint = if shown_now { crate::fly::menus::bar_menu_hint(*item).to_string() } else { t!("на этой панели его нет", "not on this bar", ja: "このバーには表示されない", pt: "não nesta barra", zh: "此任务栏不显示", es: "no en esta barra", de: "nicht auf dieser Leiste", fr: "pas sur cette barre", tr: "bu çubukta yok", tw: "此工作列不顯示", ko: "이 작업 표시줄에는 없음").to_string() };
-        let mut right = cx - sc(8);
+        // the row's words: why the row is dimmed, at the right end, left of the chips. The menu's shortcut hints
+        // (Win+D and friends) stay on the menu itself — beside these arrows they only stood in their way.
+        let hint = if shown_now { String::new() } else { t!("на этой панели его нет", "not on this bar", ja: "このバーには表示されない", pt: "não nesta barra", zh: "此任务栏不显示", es: "no en esta barra", de: "nicht auf dieser Leiste", fr: "pas sur cette barre", tr: "bu çubukta yok", tw: "此工作列不顯示", ko: "이 작업 표시줄에는 없음").to_string() };
+        let mut right = chip_x0 - sc(8);
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             right -= text_size(dc, f_small, &hint).0 + sc(8);
-            text(dc, &hint, RECT { left: row.left + sc(14), right: cx - sc(8), ..row }, mix(p.dim, p.bg, 0.25), DT_RIGHT);
+            text(dc, &hint, RECT { left: row.left + sc(14), right: chip_x0 - sc(8), ..row }, mix(p.dim, p.bg, 0.25), DT_RIGHT);
         }
         SelectObject(dc, f_menu);
         text(dc, &crate::fly::menus::bar_menu_label(*item, op), RECT { left: row.left + sc(14), right, ..row }, if danger { i18n::style::BAD } else if !shown_now { mix(p.text, p.bg, 0.55) } else { p.text }, DT_LEFT);

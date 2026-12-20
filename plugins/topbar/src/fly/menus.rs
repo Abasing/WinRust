@@ -216,13 +216,16 @@ pub fn context_menu(x: i32) {
         if sep {
             it = it.sep();
         }
-        if matches!(i, B::WinSettings) {
-            // the shortcut that opens Windows' settings is configurable (rust-shortcuts): show the user's binding,
-            // "Win+I" only while it is untouched — the fixed menu on main did the same
-            let k = i18n::shortcuts::get(i18n::shortcuts::Action::ShellOpenSettings);
-            it = if k.is_none() { it.hint(bar_menu_hint(i)) } else { it.hint(k.format()) };
-        } else if !bar_menu_hint(i).is_empty() {
-            it = it.hint(bar_menu_hint(i));
+        if crate::opt(Opt::NoMenuHints) == 0 {
+            if matches!(i, B::WinSettings) {
+                // the shortcut that opens Windows' settings is configurable (rust-shortcuts): show the user's binding,
+                // "Win+I" only while it is untouched — the fixed menu on main did the same. Bar menu's own switch
+                // (Keyboard shortcuts in the menu) can keep the whole lot off the menu
+                let k = i18n::shortcuts::get(i18n::shortcuts::Action::ShellOpenSettings);
+                it = if k.is_none() { it.hint(bar_menu_hint(i)) } else { it.hint(k.format()) };
+            } else if !bar_menu_hint(i).is_empty() {
+                it = it.hint(bar_menu_hint(i));
+            }
         }
         if matches!(i, B::CloseBar) {
             it = it.danger();
