@@ -89,8 +89,9 @@ pub(crate) fn wlan_present() -> Option<bool> {
 // ---- the bar's own internet probe ----
 // Windows' verdict (the NCSI hint behind its tray icon) can stay "no internet" long after traffic flows
 // again: what failed was the probe to msftconnecttest, not the internet (a DNS hiccup, a captive-portal
-// check blocked, a proxy). While the hint is dark, a small socket probe asks the internet itself; its last
-// "yes" (younger than 20 s) counts as online too, so the icon follows reality instead of a stale verdict.
+// check blocked, a proxy). While the hint is dark, a small socket probe asks the internet itself — once
+// within a couple of seconds, then with a backoff that settles at one probe every 30 s; its last "yes"
+// (younger than 45 s) counts as online too, so the icon follows reality instead of a stale verdict.
 static PROBE_YES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // unix ms of the last probe that reached the internet
 static PROBE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // the hint is dark: go and ask
 static PROBE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -102,7 +103,7 @@ fn unix_ms() -> u64 {
 /// Online also when our own probe reached the internet recently: the hint may be wrong, the sockets are not.
 fn probe_online() -> bool {
     let yes = PROBE_YES.load(Relaxed);
-    yes != 0 && unix_ms().saturating_sub(yes) < 20_000 // the grace also keeps a brief blip from flipping the icon
+    yes != 0 && unix_ms().saturating_sub(yes) < 45_000 // outlasts the 30 s probe cadence, and keeps a brief blip from flipping the icon
 }
 
 /// One non-blocking TCP connect to a public anycast address: it succeeds wherever any traffic leaves the
@@ -149,19 +150,29 @@ unsafe fn probe_once() -> bool {
     false
 }
 
-/// The probe thread: every 2 s while the hint is dark, ask the internet itself. A "yes" lands in PROBE_YES;
-/// the bar's next status read picks it up there, and the icon turns honest at once.
+/// The probe thread: while the hint is dark, ask the internet itself — the first probe lands within a couple
+/// of seconds so a wrong verdict is corrected at once, and while the hint stays dark the probes back off to
+/// one every 30 s, so a dark hint costs the network at most two light TCP connects a minute. A "yes" lands
+/// in PROBE_YES; the bar's next status read picks it up there, and the icon turns honest at once.
 fn start_probe() {
     if PROBE_STARTED.swap(true, Relaxed) {
         return;
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        if !PROBE_WANTED.load(Relaxed) {
-            continue; // the hint says online: nothing to ask
-        }
-        if unsafe { probe_once() } {
-            PROBE_YES.store(unix_ms(), Relaxed);
+    std::thread::spawn(|| {
+        let mut wait = 2u64; // seconds until the next probe; grows while the hint stays dark
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+            if !PROBE_WANTED.load(Relaxed) {
+                wait = 2; // the hint says online: nothing to ask; the next dark spell probes close again
+                continue;
+            }
+            if unsafe { probe_once() } {
+                PROBE_YES.store(unix_ms(), Relaxed);
+            }
+            wait = match wait {
+                2 => 15,  // first verdict is in: settle toward a 30 s cadence
+                _ => 30,
+            };
         }
     });
 }
