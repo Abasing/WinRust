@@ -18,6 +18,7 @@ enum Hit {
     MenuRow(usize), // a row of the Bar menu editor's picture of the menu
     Chip(usize, usize),
     Search,
+    Reset, // the section's reset, at the top right corner of the content
 }
 
 enum Kind {
@@ -84,6 +85,117 @@ fn flip(o: Opt) {
     crate::set_opt(o, (crate::opt(o) == 0) as u32);
 }
 
+/// Where a name longer than its place has slid to at `ms`: out to the end of its room and back, at 24 px a
+/// second, so the whole word crosses the screen but never leaves its area. `span` = the room it has to gain.
+fn slide_offset(span: i32, ms: u32) -> i32 {
+    if span <= 0 {
+        return 0;
+    }
+    let path = span as u64;
+    let t = (ms as u64 * 24 / 1000) % (2 * path);
+    (if t <= path { t } else { 2 * path - t }) as i32
+}
+
+/// The timers of the settings window: the middle button's autoscroll and the section names' slide.
+const MID_TIMER: usize = 1;
+const SLIDE_TIMER: usize = 2;
+
+/// Middle-button autoscroll, the way the browser does it: a middle click anchors a mark, the pointer's
+/// distance from it scrolls the rows at that speed, any button or key lets go again.
+unsafe fn autoscroll(h: HWND, on: bool, x: i32, y: i32) {
+    if on && !MID_ON.get() {
+        MID_ON.set(true);
+        MIDS.set((x, y));
+        MID_V.set(0);
+        SetCapture(h);
+        SetTimer(h, MID_TIMER, 16, None);
+        InvalidateRect(h, null(), 0);
+    } else if !on && MID_ON.get() {
+        MID_ON.set(false);
+        ReleaseCapture();
+        KillTimer(h, MID_TIMER);
+        InvalidateRect(h, null(), 0);
+    }
+}
+
+/// Puts every setting of section `s` back to what a fresh install shows there. The saved looks of section 1 go
+/// with it (the reset asks twice); the menu's order and the shortcuts go back to their defaults too.
+unsafe fn reset_section(h: HWND, s: usize) {
+    use i18n::style::{self as st, Side, Style};
+    macro_rules! off {
+        ($($o:expr),*) => {{ $(crate::set_opt($o, 0));* }};
+    }
+    match s {
+        0 => {
+            st::Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
+            off!(Opt::PreviewGlass);
+            relook(false);
+        }
+        1 => {
+            st::save_themes(&[]);
+            let _ = st::set_windows_looks(&Default::default());
+            relook(true);
+        }
+        2 => {
+            st::set_side(Side::Bottom);
+            st::set_bar_size(1);
+            st::set_icon_size(60);
+            st::set_autohide_mode(st::AutoHide::Off);
+            st::set_floating(false);
+            off!(Opt::HideDelay, Opt::FitContent, Opt::AppIconPx, Opt::NoIconContrast, Opt::IndicatorStyle, Opt::FontPct, Opt::FloatDock);
+            reload_icons();
+            relook(true);
+        }
+        3 => {
+            st::set_align_left(!i18n::win11());
+            st::set_start_left(false);
+            st::set_tray_all(false);
+            off!(Opt::StartFirst, Opt::NeverCombine, Opt::NoSearch, Opt::SearchPill, Opt::NoTaskView, Opt::NoStore, Opt::StartGrid, Opt::StartAll, Opt::NoDiscordCount, Opt::Keyboard, Opt::NoGear, Opt::CpuWidget, Opt::MemWidget, Opt::NetWidget, Opt::CompactStats);
+            crate::set_power_shown(true);
+            refresh_buttons();
+            relook(true);
+        }
+        4 => {
+            crate::set_stick(false);
+            st::set_alttab_per_monitor(false);
+            off!(Opt::OwnMonitor, Opt::GroupClick, Opt::DragCancel, Opt::NoKill, Opt::BigAltTab, Opt::NoAltHover, Opt::NoToasts);
+            relook(false);
+        }
+        5 => {
+            off!(Opt::Island, Opt::IslandNotch, Opt::IslandRest, Opt::IslandQuiet);
+            island::update();
+        }
+        6 => off!(Opt::NoSnip, Opt::ShotAlways, Opt::PrtScRegion, Opt::ShotNoClip, Opt::ShotNoFile, Opt::ShotFormat, Opt::ShotQuality, Opt::ShotUpload, Opt::ShotKey),
+        7 => {
+            // the default is Windows' own display language: the choice file goes away, the reload follows Windows
+            if let Some(f) = std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("lang.txt")) {
+                _ = std::fs::remove_file(f);
+            }
+            i18n::reload_lang();
+            InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+        }
+        // the Reset section: everything at once, the way its own row does
+        8 => {
+            i18n::style::reset_all();
+            crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+            crate::set_power_shown(true);
+            crate::set_stick(false);
+            _ = std::fs::remove_file(crate::barmenu::file());
+            _ = std::fs::remove_file(crate::arrange::lock_file());
+            crate::arrange::LOCK.store(0xFF, Relaxed);
+            second::set_enabled(true);
+            reset_shown();
+            relook(true);
+        }
+        _ => {
+            crate::barmenu::save(&crate::barmenu::default_order());
+            off!(Opt::NoMenuHints);
+        }
+    }
+    RESET_ARMED.set(false);
+    InvalidateRect(h, null(), 0);
+}
+
 /// A setting answers the search when the typed text is part of its label or its hint (case does not matter).
 fn row_matches(label: &str, hint: &str, q: &str) -> bool {
     let q = q.trim().to_lowercase();
@@ -134,8 +246,15 @@ thread_local! {
     static HOVER: Cell<Option<Hit>> = const { Cell::new(None) };
     static SCROLL: Cell<i32> = const { Cell::new(0) }; // logical px
     static ARMED: Cell<bool> = const { Cell::new(false) }; // a confirm row was clicked once
+    static RESET_ARMED: Cell<bool> = const { Cell::new(false) }; // the section reset was clicked once (it asks twice)
     static Q: RefCell<String> = const { RefCell::new(String::new()) }; // what is typed to find a setting
     static SEARCH_F: Cell<bool> = const { Cell::new(false) }; // the search field holds the keyboard (its caret shows)
+    static SLIDE: Cell<u32> = const { Cell::new(0) }; // the section names' slide: ms since it began
+    static ANIM: Cell<bool> = const { Cell::new(false) }; // the last paint drew a sliding name
+    static SLIDE_T: Cell<bool> = const { Cell::new(false) }; // the slide timer is armed
+    static MID_ON: Cell<bool> = const { Cell::new(false) }; // the middle button's autoscroll is on
+    static MIDS: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // its anchor (device px)
+    static MID_V: Cell<i32> = const { Cell::new(0) }; // the last step it took (logical px a tick)
     static HITS: RefCell<Vec<(RECT, Hit)>> = const { RefCell::new(Vec::new()) }; // what the last paint drew where
     static TOPS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; // the last paint's row tops (logical px from the first row), and the end
 }
@@ -700,6 +819,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
                 crate::barmenu::save(&crate::barmenu::default_order());
             }));
+            v.push(toggle(t!("Сочетания клавиш в меню", "Keyboard shortcuts in the menu", ja: "メニューのショートカット キー", pt: "Atalhos de teclado no menu", zh: "菜单中的快捷键", es: "Atajos de teclado en el menú", de: "Tastenkürzel im Menü", fr: "Raccourcis clavier dans le menu", tr: "Menüde kısayol tuşları", tw: "選單中的鍵盤快速鍵", ko: "메뉴의 키보드 단축키"), crate::opt(Opt::NoMenuHints) == 0, || flip(Opt::NoMenuHints)).hint(t!("Win+D у «Показать рабочий стол» и другие", "Win+D by 'Show the desktop' and the others", ja: "「デスクトップの表示」の Win+D など", pt: "Win+D em 'Mostrar a área de trabalho' e outros", zh: "“显示桌面”旁的 Win+D 等", es: "Win+D en 'Mostrar el escritorio' y otros", de: "Win+D bei „Desktop anzeigen“ und andere", fr: "Win+D à côté de « Afficher le Bureau », entre autres", tr: "'Masaüstünü göster' yanındaki Win+D ve diğerleri", tw: "「顯示桌面」旁的 Win+D 等", ko: "'바탕 화면 보이기'의 Win+D 등")));
             v
         }
         _ => vec![
@@ -926,6 +1046,7 @@ unsafe fn content_h(h: HWND) -> i32 {
 }
 
 unsafe fn goto(h: HWND, s: usize) {
+    RESET_ARMED.set(false); // a reset that was asked for the last section stays behind
     if s != SEC.get() {
         SEC.set(s); FOCUS.set(None); SCROLL.set(0); ARMED.set(false);
     }
@@ -1054,6 +1175,7 @@ unsafe fn paint(h: HWND) {
         fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, rad - sc(4));
     };
     let mut hits = Vec::new();
+    ANIM.set(false);
     fill(dc, cr, p.bg, 0);
     winrust_common::style::backdrop(dc, RECT { left: sc(SIDE_W), ..cr }, SCALE.get());
     fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
@@ -1076,7 +1198,21 @@ unsafe fn paint(h: HWND) {
         SelectObject(dc, f_glyph);
         text(dc, glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, if sel { p.accent } else { p.dim }, DT_CENTER);
         SelectObject(dc, f_body);
-        text(dc, name, RECT { left: r.left + sc(46), ..r }, if sel { p.text } else { mix(p.dim, p.text, 0.5) }, DT_LEFT);
+        // a name longer than its place slides inside it while it is the one on stage (or under the pointer):
+        // out to the end of its room and back, clipped, so it never steps out of its area
+        let tr = RECT { left: r.left + sc(46), ..r };
+        let (tw, _) = text_size(dc, f_body, name);
+        let name_c = if sel { p.text } else { mix(p.dim, p.text, 0.5) };
+        if tw > tr.right - tr.left && (sel || hov == Some(Hit::Side(i))) {
+            let off = slide_offset(tw - (tr.right - tr.left), SLIDE.get());
+            ANIM.set(true);
+            let csaved = SaveDC(dc);
+            IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
+            text(dc, name, RECT { left: tr.left - off, right: tr.left - off + tw + sc(2), ..tr }, name_c, DT_LEFT);
+            RestoreDC(dc, csaved);
+        } else {
+            text(dc, name, tr, name_c, DT_LEFT);
+        }
         hits.push((r, Hit::Side(i)));
     }
 
@@ -1099,7 +1235,7 @@ unsafe fn paint(h: HWND) {
     }
     hits.push((sb, Hit::Search));
 
-    // the chosen section (or, while the search has text, what it found)
+    // the chosen section (or, while the search has text, what it found); the reset keeps off the title's right
     let (cl, crt) = (sc(SIDE_W + 28), cw - sc(28));
     let (name, sub) = if q.is_empty() {
         let (_, n, s) = secs[SEC.get().min(secs.len() - 1)];
@@ -1107,10 +1243,24 @@ unsafe fn paint(h: HWND) {
     } else {
         (t!("Найдено в настройках", "Search results", ja: "検索結果", pt: "Resultados da busca", zh: "搜索结果", es: "Resultados de la búsqueda", de: "Suchergebnisse", fr: "Résultats de la recherche", tr: "Arama sonuçları", tw: "搜尋結果", ko: "검색 결과"), t!("Клик по строке открывает настройку в её разделе", "A click opens the setting in its section", ja: "クリックでその設定のセクションを開きます", pt: "Um clique abre a configuração em sua seção", zh: "点击后在对应分区中打开该设置", es: "Un clic abre la configuración en su sección", de: "Ein Klick öffnet die Einstellung in ihrem Bereich", fr: "Un clic ouvre le réglage dans sa section", tr: "Tıklama, ayarı kendi bölümünde açar", tw: "點擊後在其分區中開啟該設定", ko: "클릭하면 해당 설정의 섹션에서 엽니다"))
     };
+    let reset_w = if q.is_empty() { sc(104) } else { 0 };
     SelectObject(dc, f_title);
-    text(dc, name, RECT { left: cl, top: sc(14), right: crt, bottom: sc(48) }, p.text, DT_LEFT);
+    text(dc, name, RECT { left: cl, top: sc(14), right: crt - reset_w, bottom: sc(48) }, p.text, DT_LEFT);
     SelectObject(dc, f_small);
     text(dc, sub, RECT { left: cl, top: sc(46), right: crt, bottom: sc(66) }, p.dim, DT_LEFT);
+    // the section's reset, at the top right corner: the first click asks (the pill turns red), the second puts
+    // every setting of the section back to how a fresh install shows them. The search's list has no section.
+    if q.is_empty() {
+        let armed = RESET_ARMED.get();
+        let reset_rc = RECT { left: crt - sc(96), top: sc(15), right: crt, bottom: sc(45) };
+        let pill_c = if armed { mix(card, i18n::style::BAD, 0.18) } else if hov == Some(Hit::Reset) { mix(card, p.text, 0.09) } else { mix(side, p.text, 0.03) };
+        fill(dc, reset_rc, pill_c, rr(15));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E777}", RECT { left: reset_rc.left + sc(6), right: reset_rc.left + sc(30), ..reset_rc }, if armed { i18n::style::BAD } else { p.dim }, DT_CENTER);
+        SelectObject(dc, f_small);
+        text(dc, t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"), RECT { left: reset_rc.left + sc(30), right: reset_rc.right - sc(10), ..reset_rc }, if armed { i18n::style::BAD } else { mix(p.dim, p.text, 0.4) }, DT_LEFT);
+        hits.push((reset_rc, Hit::Reset));
+    }
     let rs = current_rows();
     // the menu's picture is taller than a row: every row brings its own height (the rest are ROW high)
     let heights: Vec<i32> = rs.iter().map(|r| if let Kind::MenuList = r.kind { menu_preview_h() } else { ROW }).collect();
@@ -1227,7 +1377,27 @@ unsafe fn paint(h: HWND) {
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_) | Hit::Search) || r.bottom > top);
+    hits.retain(|(r, h)| matches!(h, Hit::Side(_) | Hit::Search | Hit::Reset) || r.bottom > top);
+    // the autoscroll's mark: where the middle click anchored, its chevrons light in the direction it moves
+    if MID_ON.get() {
+        let (ax, ay) = MIDS.get();
+        let d = sc(16);
+        let ar = RECT { left: ax - d, top: ay - d, right: ax + d, bottom: ay + d };
+        fill(dc, ar, line, d);
+        fill(dc, RECT { left: ar.left + 1, top: ar.top + 1, right: ar.right - 1, bottom: ar.bottom - 1 }, card, d - 1);
+        let cy = (ar.top + ar.bottom) / 2;
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E70E}", RECT { left: ar.left, top: ar.top - sc(3), right: ar.right, bottom: cy }, if MID_V.get() < 0 { p.accent } else { p.dim }, DT_CENTER);
+        text(dc, "\u{E70D}", RECT { left: ar.left, top: cy, right: ar.right, bottom: ar.bottom + sc(3) }, if MID_V.get() > 0 { p.accent } else { p.dim }, DT_CENTER);
+    }
+    // the slide timer runs only while a name is actually sliding (arm it or retire it once, not on every paint)
+    if ANIM.get() != SLIDE_T.replace(ANIM.get()) {
+        if ANIM.get() {
+            SetTimer(h, SLIDE_TIMER, 33, None);
+        } else {
+            KillTimer(h, SLIDE_TIMER);
+        }
+    }
     HITS.set(hits);
     TOPS.set(tops);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
@@ -1259,6 +1429,7 @@ unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_m
     fill(dc, panel, if style().light() { mix(p.bg, p.dim, 0.3) } else { mix(p.bg, p.text, 0.12) }, sc(16));
     fill(dc, RECT { left: panel.left + 1, top: panel.top + 1, right: panel.right - 1, bottom: panel.bottom - 1 }, p.bg, sc(16));
     let (cw, gap) = (sc(24), sc(2));
+    let chip_x0 = panel.right - sc(6) - sc(8) - cw * 4 - gap * 3; // where the edit chips start: the words keep left of this
     let mut y = panel.top + sc(6);
     for (e, (item, sep)) in preview.iter().enumerate() {
         if *sep {
@@ -1275,7 +1446,7 @@ unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_m
         }
         hits.push((row, Hit::MenuRow(e)));
         let cy = (row.top + row.bottom) / 2;
-        let mut cx = row.right - sc(8) - cw * 4 - gap * 3;
+        let mut cx = chip_x0;
         for (a, glyph) in [(0usize, "\u{E711}"), (1, "\u{E70E}"), (2, "\u{E70D}"), (3, "\u{E921}")] {
             let chip = RECT { left: cx, top: cy - sc(11), right: cx + cw, bottom: cy + sc(11) };
             let hot_chip = hov == Some(Hit::Chip(ml_i, e * 4 + a));
@@ -1293,15 +1464,16 @@ unsafe fn paint_menu_list(dc: HDC, rc: RECT, cl: i32, crt: i32, ml_i: usize, f_m
         // the check of Lock the taskbar, where the menu draws its own
         if matches!(item, crate::barmenu::Item::Lock) && crate::arrange::locked() {
             let d = sc(4);
-            fill(dc, RECT { left: cx - sc(8) - 2 * d, top: cy - d, right: cx - sc(8), bottom: cy + d }, p.accent, 2 * d);
+            fill(dc, RECT { left: chip_x0 - sc(8) - 2 * d, top: cy - d, right: chip_x0 - sc(8), bottom: cy + d }, p.accent, 2 * d);
         }
-        // the row's words: the hint at the right end (the menu's shortcut, or why the row is dimmed)
-        let hint = if shown_now { crate::fly::menus::bar_menu_hint(*item).to_string() } else { t!("на этой панели его нет", "not on this bar", ja: "このバーには表示されない", pt: "não nesta barra", zh: "此任务栏不显示", es: "no en esta barra", de: "nicht auf dieser Leiste", fr: "pas sur cette barre", tr: "bu çubukta yok", tw: "此工作列不顯示", ko: "이 작업 표시줄에는 없음").to_string() };
-        let mut right = cx - sc(8);
+        // the row's words: why the row is dimmed at the right end, left of the chips. The menu's own shortcut
+        // hints (Win+D and friends) stay on the menu itself; here the chips are the words' neighbours.
+        let hint = if shown_now { String::new() } else { t!("на этой панели его нет", "not on this bar", ja: "このバーには表示されない", pt: "não nesta barra", zh: "此任务栏不显示", es: "no en esta barra", de: "nicht auf dieser Leiste", fr: "pas sur cette barre", tr: "bu çubukta yok", tw: "此工作列不顯示", ko: "이 작업 표시줄에는 없음").to_string() };
+        let mut right = chip_x0 - sc(8);
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             right -= text_size(dc, f_small, &hint).0 + sc(8);
-            text(dc, &hint, RECT { left: row.left + sc(14), right: cx - sc(8), ..row }, mix(p.dim, p.bg, 0.25), DT_RIGHT);
+            text(dc, &hint, RECT { left: row.left + sc(14), right: chip_x0 - sc(8), ..row }, mix(p.dim, p.bg, 0.25), DT_RIGHT);
         }
         SelectObject(dc, f_menu);
         text(dc, &crate::fly::menus::bar_menu_label(*item, op), RECT { left: row.left + sc(14), right, ..row }, if danger { i18n::style::BAD } else if !shown_now { mix(p.text, p.bg, 0.55) } else { p.text }, DT_LEFT);
@@ -1335,13 +1507,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_LBUTTONDOWN => {
             KEYS.set(false);
+            autoscroll(h, false, x, y);
             match hit(x, y) {
                 Some(Hit::Search) => {
                     SEARCH_F.set(true); // the caret comes up: what is typed goes to the search
                     IN_SIDE.set(false);
                     InvalidateRect(h, null(), 0);
                 }
+                Some(Hit::Reset) => {
+                    // the first click asks (the pill turns red), the second resets this section's settings
+                    if RESET_ARMED.replace(false) {
+                        let sec = SEC.get().min(sections().len() - 1);
+                        reset_section(h, sec);
+                        if IsWindow(h) != 0 {
+                            SetWindowTextW(h, wide(title()).as_ptr()); // the language may have changed
+                            frame(h);
+                        }
+                    } else {
+                        RESET_ARMED.set(true);
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
                 Some(Hit::Side(s)) => {
+                    RESET_ARMED.set(false);
                     IN_SIDE.set(true);
                     goto(h, s);
                 }
@@ -1362,6 +1550,40 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
             }
         }
+        WM_MBUTTONDOWN => {
+            KEYS.set(false);
+            autoscroll(h, true, x, y);
+        }
+        WM_MBUTTONUP | WM_RBUTTONDOWN => {
+            autoscroll(h, false, x, y);
+        }
+        WM_CAPTURECHANGED => {
+            MID_ON.set(false);
+            KillTimer(h, MID_TIMER);
+            InvalidateRect(h, null(), 0);
+        }
+        WM_TIMER => {
+            if wp == MID_TIMER as WPARAM && MID_ON.get() {
+                // the pointer's distance from the anchor is the speed: near it nothing moves, at the dead
+                // zone's edge it crawls, further out it runs (about a screen of rows in a second and a half)
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                _ = ScreenToClient(h, &mut pt);
+                let dy = ((pt.y - MIDS.get().1) as f32 / SCALE.get()) as i32;
+                let dead = sc(8);
+                MID_V.set(if dy.abs() <= dead { 0 } else { (dy - dead * dy.signum()) / 5 });
+                if MID_V.get() != 0 {
+                    let total = TOPS.with_borrow(|v| v.last().copied().unwrap_or(0));
+                    let max = max_scroll(total, content_h(h));
+                    SCROLL.set((SCROLL.get() + MID_V.get()).clamp(0, max));
+                    HOVER.set(None);
+                    InvalidateRect(h, null(), 0);
+                }
+            } else if wp == SLIDE_TIMER as WPARAM && ANIM.get() {
+                SLIDE.set(SLIDE.get().wrapping_add(33));
+                InvalidateRect(h, null(), 0);
+            }
+        }
         WM_MOUSEWHEEL => {
             let d = (wp >> 16) as i16 as i32;
             SCROLL.set((SCROLL.get() - d * ROW / 120 * 2).max(0)); // paint clamps the bottom end
@@ -1369,6 +1591,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             InvalidateRect(h, null(), 0);
         }
         WM_CHAR => {
+            RESET_ARMED.set(false); // the search's list has no section to reset
             // the search takes what is typed wherever the keyboard sits: Backspace erases, Enter and Esc stay WM_KEYDOWN's
             let c = wp as u32;
             match c {
@@ -1386,8 +1609,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             SCROLL.set(0);
             InvalidateRect(h, null(), 0);
         }
-        WM_KEYDOWN => key(h, wp as u16),
+        WM_KEYDOWN => {
+            autoscroll(h, false, 0, 0); // any key lets go of the autoscroll, Esc included
+            key(h, wp as u16);
+        }
         WM_DESTROY => {
+            autoscroll(h, false, 0, 0);
+            KillTimer(h, SLIDE_TIMER);
+            SLIDE_T.set(false);
             WIN.set(null_mut());
             HITS.set(Vec::new());
             Q.with_borrow_mut(|q| q.clear()); // the next window opens on a section, not on the last search
@@ -1463,6 +1692,20 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn the_slide_stays_inside_its_area_and_comes_back() {
+        // out to the end of its room at 24 px/s, then back to the start, again and again, never past the span
+        assert_eq!(slide_offset(0, 100_000), 0);
+        assert_eq!(slide_offset(-5, 0), 0);
+        assert_eq!(slide_offset(100, 0), 0);
+        assert_eq!(slide_offset(100, 1000), 24);
+        assert_eq!(slide_offset(100, 4167), 100); // the end of its room
+        assert_eq!(slide_offset(100, 5000), 80); // on the way back
+        assert_eq!(slide_offset(100, 8334), 0); // home again: 8334 ms is a full out-and-back
+        assert_eq!(slide_offset(100, 20_000), 80); // the second run, still inside
+        assert!(slide_offset(37, 123_456) <= 37);
     }
 
     #[test]

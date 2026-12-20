@@ -207,8 +207,8 @@ pub fn context_menu(x: i32) {
         if sep {
             it = it.sep();
         }
-        if !bar_menu_hint(i).is_empty() {
-            it = it.hint(bar_menu_hint(i));
+        if !bar_menu_hint(i).is_empty() && crate::opt(Opt::NoMenuHints) == 0 {
+            it = it.hint(bar_menu_hint(i)); // the user can keep the keyboard's shortcuts off the menu (settings > Bar menu)
         }
         if matches!(i, B::CloseBar) {
             it = it.danger();
