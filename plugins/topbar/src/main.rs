@@ -1195,6 +1195,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
             release_host(hwnd);
+            argus::release(hwnd); // the readings strip goes back under its taskbar before the bar's children go down
             show_taskbar(OLD_STATE.get());
             forget_taskbar_state();
             announce(); // icons go back to explorer's tray
