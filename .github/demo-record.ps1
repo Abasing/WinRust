@@ -5,6 +5,17 @@ $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 
+# The capture sees only a composed desktop: if the runner's session came in over RDP, move it onto the
+# console once so the screen keeps being drawn (a disconnected RDP session captures black frames).
+try {
+  $quser = quser 2>$null
+  $line = $quser | Select-String 'rdp-tcp' | Select-Object -First 1
+  if ($line) {
+    $sid = [int]($line.ToString() -replace '^.*?\s(\d+)\s+Active.*$', '$1')
+    if ($sid -gt 0) { & "$env:SystemRoot\System32\tscon.exe" $sid /dest:console 2>$null | Out-Null }
+  }
+} catch { }
+
 $root = Split-Path -Parent $PSScriptRoot
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'demo') | Out-Null
 $dir = (Resolve-Path (Join-Path $root 'demo')).Path
